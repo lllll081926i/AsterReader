@@ -115,8 +115,14 @@ object AsterMotion {
     )
 
     val pressSpringSpec = spring<Float>(
-        dampingRatio = Spring.DampingRatioMediumBouncy,
-        stiffness = 620f
+        dampingRatio = 0.65f,
+        stiffness = 700f
+    )
+
+    /** 详情底部悬浮小岛入场弹簧：先略让再展开越过一点，随即柔和收回一段稳住。 */
+    val islandPopSpringSpec = spring<Float>(
+        dampingRatio = 0.56f,
+        stiffness = 350f
     )
 
     // Effects Specs
@@ -139,12 +145,12 @@ object AsterMotion {
         if (reduceMotion) snap() else MaterialTheme.motionScheme.defaultSpatialSpec()
 
     val dockPillSpringSpec = spring<Float>(
-        dampingRatio = 0.80f,
-        stiffness = 460f
+        dampingRatio = 0.74f,
+        stiffness = 500f
     )
 
     /**
-     * 主导航 Tab 切换：按 Tab 顺序方向做清晰的水平滑入滑出 + 平滑交叉淡变，与底部滑块联动。
+     * 主导航 Tab 切换：由底部滑动胶囊提示方向，页面内容原地干净交叉淡变，告别左右横向滑动眩晕感。
      */
     fun tabTransition(
         reduceMotion: Boolean,
@@ -152,25 +158,52 @@ object AsterMotion {
     ): ContentTransform = if (reduceMotion) {
         EnterTransition.None togetherWith ExitTransition.None
     } else {
-        val dir = if (direction >= 0) 1 else -1
-        val enter = slideInHorizontally(
-            animationSpec = tween(durationMillis = 260, easing = EmphasizedDecelerateEasing),
-            initialOffsetX = { (it * 0.18f * dir).toInt() }
-        ) + fadeIn(
-            animationSpec = tween(durationMillis = 220, delayMillis = 30, easing = EmphasizedDecelerateEasing)
+        val enter = fadeIn(
+            animationSpec = tween(durationMillis = 190, delayMillis = 30, easing = EmphasizedDecelerateEasing)
+        ) + scaleIn(
+            animationSpec = tween(durationMillis = 200, delayMillis = 30, easing = EmphasizedDecelerateEasing),
+            initialScale = 0.992f
         )
-        val exit = slideOutHorizontally(
-            animationSpec = tween(durationMillis = 210, easing = EmphasizedAccelerateEasing),
-            targetOffsetX = { (-it * 0.14f * dir).toInt() }
-        ) + fadeOut(
-            animationSpec = tween(durationMillis = 150, easing = EmphasizedAccelerateEasing)
+        val exit = fadeOut(
+            animationSpec = tween(durationMillis = 110, easing = EmphasizedAccelerateEasing)
         )
-        enter togetherWith exit
+        ContentTransform(
+            targetContentEnter = enter,
+            initialContentExit = exit,
+            targetContentZIndex = if (direction >= 0) 0.5f else -0.5f
+        )
     }
 
     /**
-     * 流体页面导航转场（MD3 Shared-Axis X 风格）：
-     * 对称支持前进（入栈）与返回（出栈），基于 graphicsLayer 零重组执行。
+     * 带共享封面元素的页面转场（如书库/搜索/书架/系列 <-> 作品详情）：
+     * 严禁与整页缩放/侧向轻滑冲突；背景仅做干净的 Z 轴层级淡入淡出，由共享封面承担空间飞跃。
+     */
+    fun sharedDetailTransition(
+        reduceMotion: Boolean = false,
+        forward: Boolean = true
+    ): ContentTransform {
+        if (reduceMotion) {
+            return EnterTransition.None togetherWith ExitTransition.None
+        }
+        return if (forward) {
+            ContentTransform(
+                targetContentEnter = fadeIn(tween(durationMillis = 210, easing = EmphasizedDecelerateEasing)),
+                initialContentExit = fadeOut(tween(durationMillis = 130, easing = EmphasizedAccelerateEasing)),
+                targetContentZIndex = 1f
+            )
+        } else {
+            ContentTransform(
+                targetContentEnter = fadeIn(tween(durationMillis = 190, easing = EmphasizedDecelerateEasing)),
+                initialContentExit = fadeOut(tween(durationMillis = 160, easing = EmphasizedAccelerateEasing)),
+                targetContentZIndex = -1f
+            )
+        }
+    }
+
+    /**
+     * 纵深页面转场（MD3 Z-Axis Depth Reveal，无横向“轻滑入”）：
+     * - 前进：新页居于上层柔和放大浮现，旧页在底层稳妥淡暗退出；
+     * - 返回：明确设置 targetContentZIndex = -1f，让正在关闭的顶页留在最上层向后收敛淡出，底页在原地稳稳露出来。
      */
     fun pageTransition(
         reduceMotion: Boolean = false,
@@ -179,33 +212,43 @@ object AsterMotion {
         if (reduceMotion) {
             return EnterTransition.None togetherWith ExitTransition.None
         }
-
-        val slideDir = if (forward) 1 else -1
-        val enter = slideInHorizontally(
-            animationSpec = tween(durationMillis = 280, easing = EmphasizedDecelerateEasing),
-            initialOffsetX = { (it * (if (forward) 0.14f else 0.10f) * slideDir).toInt() }
-        ) + fadeIn(
-            animationSpec = tween(durationMillis = 220, delayMillis = 20, easing = EmphasizedDecelerateEasing)
-        ) + scaleIn(
-            animationSpec = tween(durationMillis = 280, easing = EmphasizedDecelerateEasing),
-            initialScale = if (forward) 0.965f else 0.98f
-        )
-
-        val exit = slideOutHorizontally(
-            animationSpec = tween(durationMillis = 240, easing = EmphasizedAccelerateEasing),
-            targetOffsetX = { (-it * (if (forward) 0.08f else 0.16f) * slideDir).toInt() }
-        ) + fadeOut(
-            animationSpec = tween(durationMillis = 170, easing = EmphasizedAccelerateEasing)
-        ) + scaleOut(
-            animationSpec = tween(durationMillis = 240, easing = EmphasizedAccelerateEasing),
-            targetScale = if (forward) 0.98f else 0.955f
-        )
-
-        return enter togetherWith exit
+        return if (forward) {
+            val enter = fadeIn(
+                animationSpec = tween(durationMillis = 190, easing = EmphasizedDecelerateEasing)
+            ) + scaleIn(
+                animationSpec = tween(durationMillis = 240, easing = EmphasizedDecelerateEasing),
+                initialScale = 0.955f
+            )
+            val exit = fadeOut(
+                animationSpec = tween(durationMillis = 140, easing = EmphasizedAccelerateEasing)
+            )
+            ContentTransform(
+                targetContentEnter = enter,
+                initialContentExit = exit,
+                targetContentZIndex = 1f
+            )
+        } else {
+            val enter = fadeIn(
+                animationSpec = tween(durationMillis = 180, delayMillis = 20, easing = EmphasizedDecelerateEasing)
+            )
+            val exit = scaleOut(
+                animationSpec = tween(durationMillis = 190, easing = EmphasizedAccelerateEasing),
+                targetScale = 0.94f
+            ) + fadeOut(
+                animationSpec = tween(durationMillis = 160, easing = EmphasizedAccelerateEasing)
+            )
+            ContentTransform(
+                targetContentEnter = enter,
+                initialContentExit = exit,
+                targetContentZIndex = -1f
+            )
+        }
     }
 
     /**
-     * Navigation 3 预测性返回转场：使用 LinearEasing 让手势进度 1:1 丝滑跟手。
+     * Navigation 3 预测性返回转场：
+     * 强制 targetContentZIndex = -1f 确保退出页始终位于顶层，
+     * 随手势进度 1:1 等比微缩与跟手位移，底页在下方平稳复现而不反盖或反向飞移。
      */
     fun predictivePopTransition(
         reduceMotion: Boolean = false,
@@ -215,20 +258,13 @@ object AsterMotion {
             return EnterTransition.None togetherWith ExitTransition.None
         }
         val swipeDir = if (fromLeftEdge) 1 else -1
-        val enter = slideInHorizontally(
+        val enter = fadeIn(
             animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-            initialOffsetX = { (-it * 0.08f * swipeDir).toInt() }
-        ) + scaleIn(
-            animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-            initialScale = 0.96f
-        ) + fadeIn(
-            animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-            initialAlpha = 0.65f
+            initialAlpha = 0.80f
         )
-
         val exit = slideOutHorizontally(
             animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-            targetOffsetX = { (it * 0.24f * swipeDir).toInt() }
+            targetOffsetX = { (it * 0.05f * swipeDir).toInt() }
         ) + scaleOut(
             animationSpec = tween(durationMillis = 260, easing = LinearEasing),
             targetScale = 0.90f
@@ -237,27 +273,37 @@ object AsterMotion {
             targetAlpha = 0.0f
         )
 
-        return enter togetherWith exit
+        return ContentTransform(
+            targetContentEnter = enter,
+            initialContentExit = exit,
+            targetContentZIndex = -1f
+        )
     }
 
-    /** 进入阅读器：详情轻退，阅读沉浸画布接管。 */
+    /** 进入阅读器：详情稳妥退出，阅读沉浸画布在上层柔和接管。 */
     fun readerEnterTransition(reduceMotion: Boolean = false): ContentTransform {
         if (reduceMotion) return EnterTransition.None togetherWith ExitTransition.None
-        val enter = fadeIn(tween(durationMillis = 210, easing = EmphasizedDecelerateEasing)) +
-            scaleIn(tween(durationMillis = 260, easing = EmphasizedDecelerateEasing), initialScale = 0.97f)
-        val exit = fadeOut(tween(durationMillis = 160, easing = EmphasizedAccelerateEasing)) +
-            scaleOut(tween(durationMillis = 220, easing = EmphasizedAccelerateEasing), targetScale = 0.98f)
-        return enter togetherWith exit
+        val enter = fadeIn(tween(durationMillis = 190, easing = EmphasizedDecelerateEasing)) +
+            scaleIn(tween(durationMillis = 240, easing = EmphasizedDecelerateEasing), initialScale = 0.965f)
+        val exit = fadeOut(tween(durationMillis = 130, easing = EmphasizedAccelerateEasing))
+        return ContentTransform(
+            targetContentEnter = enter,
+            initialContentExit = exit,
+            targetContentZIndex = 1f
+        )
     }
 
-    /** 退出阅读器：阅读画布轻收，详情/书库接管。 */
+    /** 退出阅读器：阅读画布留在顶层温柔微收消散，底层详情/书库稳定显现。 */
     fun readerExitTransition(reduceMotion: Boolean = false): ContentTransform {
         if (reduceMotion) return EnterTransition.None togetherWith ExitTransition.None
-        val enter = fadeIn(tween(durationMillis = 200, easing = EmphasizedDecelerateEasing)) +
-            scaleIn(tween(durationMillis = 240, easing = EmphasizedDecelerateEasing), initialScale = 0.98f)
-        val exit = fadeOut(tween(durationMillis = 170, easing = EmphasizedAccelerateEasing)) +
-            scaleOut(tween(durationMillis = 200, easing = EmphasizedAccelerateEasing), targetScale = 0.95f)
-        return enter togetherWith exit
+        val enter = fadeIn(tween(durationMillis = 180, easing = EmphasizedDecelerateEasing))
+        val exit = scaleOut(tween(durationMillis = 180, easing = EmphasizedAccelerateEasing), targetScale = 0.955f) +
+            fadeOut(tween(durationMillis = 160, easing = EmphasizedAccelerateEasing))
+        return ContentTransform(
+            targetContentEnter = enter,
+            initialContentExit = exit,
+            targetContentZIndex = -1f
+        )
     }
 
     /** 应用锁解锁转场：锁屏柔和缩小淡出，主界面稳健淡入。 */
@@ -395,7 +441,7 @@ fun Modifier.asterCardInteraction(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
 ): Modifier = this
-    .then(PressScaleElement(enabled = enabled, targetScale = 0.975f))
+    .then(PressScaleElement(enabled = enabled, targetScale = 0.982f))
     .combinedClickable(
         enabled = enabled,
         onLongClick = onLongClick,

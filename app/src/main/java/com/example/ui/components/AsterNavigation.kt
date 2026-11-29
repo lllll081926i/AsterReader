@@ -46,6 +46,13 @@ internal val NavigationFrame.stateKey: String get() = "${tab.name}/$depth/$scree
 internal fun isReturning(previous: NavigationFrame, current: NavigationFrame): Boolean =
     current.depth < previous.depth
 
+private fun isSharedDetailPair(a: NavigationFrame?, b: NavigationFrame?): Boolean {
+    val oneIsDetail = a?.screen is SubScreen.PublicationDetail || b?.screen is SubScreen.PublicationDetail
+    if (!oneIsDetail) return false
+    val other = if (a?.screen is SubScreen.PublicationDetail) b?.screen else a?.screen
+    return other == null || other is SubScreen.Search || other is SubScreen.ShelfDetail || other is SubScreen.SeriesList
+}
+
 /**
  * 基于 Jetpack Navigation 3 (`NavDisplay`) + `SharedTransitionLayout` 的根导航容器：
  * - 完整支持入栈、出栈、方向性 Tab 切换、预测性返回与共享元素过渡。
@@ -151,6 +158,7 @@ internal fun AsterNavigation(
             transitionSpec = {
                 val initialFrame = initialState.entries.lastOrNull()?.metadata?.get(FRAME_META_KEY) as? NavigationFrame
                 val targetFrame = targetState.entries.lastOrNull()?.metadata?.get(FRAME_META_KEY) as? NavigationFrame
+                val forward = (targetFrame?.depth ?: 0) >= (initialFrame?.depth ?: 0)
                 when {
                     targetFrame?.screen is SubScreen.Reader ->
                         AsterMotion.readerEnterTransition(reduceMotion)
@@ -161,9 +169,11 @@ internal fun AsterNavigation(
                         val targetIdx = MainNavDestination.entries.indexOf(targetFrame?.tab ?: MainNavDestination.LIBRARY)
                         AsterMotion.tabTransition(reduceMotion, direction = if (targetIdx >= initialIdx) 1 else -1)
                     }
+                    isSharedDetailPair(initialFrame, targetFrame) ->
+                        AsterMotion.sharedDetailTransition(reduceMotion = reduceMotion, forward = forward)
                     else -> AsterMotion.pageTransition(
                         reduceMotion = reduceMotion,
-                        forward = (targetFrame?.depth ?: 0) >= (initialFrame?.depth ?: 0)
+                        forward = forward
                     )
                 }
             },
@@ -178,6 +188,8 @@ internal fun AsterNavigation(
                         val targetIdx = MainNavDestination.entries.indexOf(targetFrame?.tab ?: MainNavDestination.LIBRARY)
                         AsterMotion.tabTransition(reduceMotion, direction = if (targetIdx >= initialIdx) 1 else -1)
                     }
+                    isSharedDetailPair(initialFrame, targetFrame) ->
+                        AsterMotion.sharedDetailTransition(reduceMotion = reduceMotion, forward = false)
                     else -> AsterMotion.pageTransition(
                         reduceMotion = reduceMotion,
                         forward = false

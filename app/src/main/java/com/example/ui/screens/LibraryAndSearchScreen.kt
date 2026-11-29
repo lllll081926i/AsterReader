@@ -821,18 +821,34 @@ fun LibraryHomeScreen(
         )
     }
 
-    // Batch Shelf Picker Dialog
+    // Batch Shelf Picker Bottom Sheet
     if (showBatchShelfPicker) {
-        AlertDialog(
+        ModalBottomSheet(
             onDismissRequest = { showBatchShelfPicker = false },
-            title = { Text("加入书架", maxLines = 1) },
-            text = {
-                androidx.compose.foundation.lazy.LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (shelves.isEmpty()) item { Text("还没有书架，先在书架页新建") }
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = asterColors.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "加入书架",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1
+                )
+                androidx.compose.foundation.lazy.LazyColumn(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (shelves.isEmpty()) item { Text("还没有书架，先在书架页新建", color = colorScheme.onSurfaceVariant) }
                     items(shelves, key = { it.id }) { shelf ->
                         Surface(
                             shape = MaterialTheme.shapes.medium,
-                            color = asterColors.surfaceContainerLow,
+                            color = asterColors.surfaceContainerHigh,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(MaterialTheme.shapes.medium)
@@ -852,13 +868,14 @@ fun LibraryHomeScreen(
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showBatchShelfPicker = false }) {
+                TextButton(
+                    onClick = { showBatchShelfPicker = false },
+                    modifier = Modifier.align(Alignment.End)
+                ) {
                     Text("取消", maxLines = 1, softWrap = false)
                 }
             }
-        )
+        }
     }
 }
 

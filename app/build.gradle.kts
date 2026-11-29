@@ -25,8 +25,8 @@ android {
     applicationId = "com.asterreader.app"
     minSdk = 31
     targetSdk = 37
-    versionCode = 7
-    versionName = "1.0.4"
+    versionCode = 8
+    versionName = "1.0.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

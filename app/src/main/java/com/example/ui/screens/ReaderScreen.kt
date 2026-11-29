@@ -497,11 +497,11 @@ private fun ReaderContent(
                 visible = showChrome,
                 enter = if (LocalAsterReduceMotion.current) androidx.compose.animation.EnterTransition.None else slideInVertically(
                     animationSpec = AsterMotion.intOffsetSpatialSpec,
-                    initialOffsetY = { it }
+                    initialOffsetY = { it / 2 }
                 ) + fadeIn(AsterMotion.fastEffectsSpec),
                 exit = if (LocalAsterReduceMotion.current) androidx.compose.animation.ExitTransition.None else slideOutVertically(
                     animationSpec = AsterMotion.intOffsetSpatialSpec,
-                    targetOffsetY = { it }
+                    targetOffsetY = { it / 2 }
                 ) + fadeOut(AsterMotion.fastEffectsSpec),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -735,38 +735,46 @@ private fun ReaderContent(
         }
     }
 
-    // 独立设置页面；系统返回只关闭设置，保留当前阅读位置。
+    // 底部抽屉式阅读设置；系统返回/下滑只关闭设置，保留当前阅读位置。
     if (showModeSheet) {
-        Dialog(
+        ModalBottomSheet(
             onDismissRequest = { showModeSheet = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+            sheetState = com.asterreader.core.designsystem.rememberAsterSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             com.asterreader.core.designsystem.AsterSettingsScale {
-            Surface(Modifier.fillMaxSize().testTag("reader_settings_page"), color = MaterialTheme.colorScheme.background) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize().statusBarsPadding().navigationBarsPadding()
-            ) {
-                com.asterreader.core.designsystem.AsterPreferenceHeader("阅读设置", { showModeSheet = false }, "返回阅读")
-                Column(Modifier.weight(1f).align(Alignment.CenterHorizontally)
-                    .widthIn(max = com.asterreader.core.designsystem.AsterPreferenceLayout.ContentMaxWidth)
-                    .fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = com.asterreader.core.designsystem.AsterLayout.PagePadding)
-                    .padding(top = com.asterreader.core.designsystem.AsterLayout.ControlSpacing)) {
-                ReaderSettingsContent(uiState, viewModel, readerMode, readerFit, readerCover,
-                    rtlOverride ?: (readerMode == ReaderLayoutMode.RTL_PAGER),
-                    onMode = { modeOverride = it; if (it != ReaderLayoutMode.DUAL_PAGE) rtlOverride = null },
-                    onFit = { fitOverride = it }, onCover = { coverOverride = it },
-                    onRightToLeft = { rtlOverride = it },
-                    onReset = { modeOverride = null; fitOverride = null; coverOverride = null; rtlOverride = null },
-                    showStatus = showMiniStatusPill, onShowStatus = { showMiniStatusPill = it })
-                if (isAtEnd && book.series.isNotBlank()) {
-                    TextButton(onClick = { viewModel.openNextVolume(book) }) { Text("下一卷") }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .testTag("reader_settings_page")
+                ) {
+                    com.asterreader.core.designsystem.AsterPreferenceHeader("阅读设置", { showModeSheet = false }, "返回阅读")
+                    Column(
+                        Modifier
+                            .weight(1f, fill = false)
+                            .align(Alignment.CenterHorizontally)
+                            .widthIn(max = com.asterreader.core.designsystem.AsterPreferenceLayout.ContentMaxWidth)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = com.asterreader.core.designsystem.AsterLayout.PagePadding)
+                            .padding(top = com.asterreader.core.designsystem.AsterLayout.ControlSpacing)
+                    ) {
+                        ReaderSettingsContent(
+                            uiState, viewModel, readerMode, readerFit, readerCover,
+                            rtlOverride ?: (readerMode == ReaderLayoutMode.RTL_PAGER),
+                            onMode = { modeOverride = it; if (it != ReaderLayoutMode.DUAL_PAGE) rtlOverride = null },
+                            onFit = { fitOverride = it }, onCover = { coverOverride = it },
+                            onRightToLeft = { rtlOverride = it },
+                            onReset = { modeOverride = null; fitOverride = null; coverOverride = null; rtlOverride = null },
+                            showStatus = showMiniStatusPill, onShowStatus = { showMiniStatusPill = it }
+                        )
+                        if (isAtEnd && book.series.isNotBlank()) {
+                            TextButton(onClick = { viewModel.openNextVolume(book) }) { Text("下一卷") }
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                    }
                 }
-                Spacer(modifier = Modifier.height(14.dp))
-                }
-            }
-            }
             }
         }
     }

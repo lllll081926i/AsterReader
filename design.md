@@ -229,13 +229,14 @@ MaterialTheme(
 | 详情 -> 阅读 | 内容淡出 + Reader surface 接管，不强行做复杂 3D 翻转 |
 | Reader Controls | 下方 Control Island 轻微位移 + fade；顶部栏同步出现 |
 | 设置开关 | 使用官方 M3 Switch 动画，不自定义轨道 |
-| 底部导航切换 | Dock 胶囊滑块 `dockPillSpringSpec` 在 Draw 阶段平滑横移，页面内容按 Tab 顺序方向做双向滑入淡变 |
+| 底部导航切换 | Dock 胶囊滑块 `dockPillSpringSpec` 在 Draw 阶段平滑横移，页面内容原地柔和交叉淡变（Fade-Through，不侧滑） |
+| 弹窗与设置抽屉 | 优先采用 `AsterModalBottomSheet`（阅读设置、目录、导入、筛选、批量选书架）；居中表单弹窗带温和淡入微聚焦 |
 | 解锁成功 | 锁屏轻微缩小/淡出，主界面淡入；认证前不参与 shared element |
 | 加密迁移 | 进度卡片展开、成功后锁图标 shape/颜色状态变化 |
 
 ### 5.4 预测性返回
 
-2026-11-25 升级为 Jetpack Navigation 3（`NavDisplay`）+ `SharedTransitionLayout` + Predictive Back：入栈与出栈采用对称的 MD3 Shared-Axis X 空间过渡（基于 `graphicsLayer` 的位移/微缩/淡变）；`predictivePopTransitionSpec` 响应系统手势缩放、位移与圆角并平滑显露底层非受保护页面，取消复原、完成仅回退一次。API 31 与三键返回走对称 `popTransitionSpec`；退场页立即释放返回拦截，旧阅读会话按 `bookId` 实例隔离清理，Reduced Motion 不执行空间动画。
+2026-11-25 升级为 Jetpack Navigation 3（`NavDisplay`）+ `SharedTransitionLayout` + Predictive Back：普通子页采用按 Z 轴层级区分的纵深聚焦/收敛过渡（前进新页置于顶层 `zIndex = 1f` 柔和浮现；返回显式设置 `targetContentZIndex = -1f`，确保退场顶页留在最上层收敛消散、底页在下方原地复现）；有共享封面元素参与的详情跳转改用纯淡入淡出配合可见性即时配对；`predictivePopTransitionSpec` 同样保持顶页居上等比微缩；API 31 与三键返回走对称 `popTransitionSpec`；退场页立即释放返回拦截，旧阅读会话按 `bookId` 实例隔离清理，Reduced Motion 不执行空间动画。
 
 导航容器按主标签和在栈页面保留可恢复状态，页面退出即释放组合和返回处理，出栈即清理状态。受保护会话禁用页面状态持久化。详情“继续阅读”恢复完整阅读视口；目录、书签和明确选页才执行跳页。
 

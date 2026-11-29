@@ -91,6 +91,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -673,6 +674,50 @@ fun PublicationDetailScreen(
         // ====================================================================
         // Unified Bottom Dock: Reading Progress Bar + Action Options Merged
         // ====================================================================
+        val animatedScope = sharedScopes.animatedScope
+        val isExitingDetail = animatedScope?.transition?.targetState == androidx.compose.animation.EnterExitState.PostExit
+        val islandReveal = remember(book.id) { Animatable(if (reduceMotion) 1f else 0f) }
+        val islandAlpha = remember(book.id) { Animatable(if (reduceMotion) 1f else 0f) }
+        LaunchedEffect(book.id, reduceMotion, isExitingDetail) {
+            if (reduceMotion) {
+                islandAlpha.snapTo(1f)
+                islandReveal.snapTo(1f)
+            } else if (isExitingDetail) {
+                launch {
+                    islandAlpha.animateTo(
+                        targetValue = 0f,
+                        animationSpec = androidx.compose.animation.core.tween(
+                            durationMillis = 120,
+                            easing = AsterMotion.EmphasizedAccelerateEasing
+                        )
+                    )
+                }
+                islandReveal.animateTo(
+                    targetValue = 0.35f,
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 120,
+                        easing = AsterMotion.EmphasizedAccelerateEasing
+                    )
+                )
+            } else {
+                islandAlpha.snapTo(0f)
+                islandReveal.snapTo(0f)
+                kotlinx.coroutines.delay(35L)
+                launch {
+                    islandAlpha.animateTo(
+                        targetValue = 1f,
+                        animationSpec = androidx.compose.animation.core.tween(
+                            durationMillis = 160,
+                            easing = AsterMotion.EmphasizedDecelerateEasing
+                        )
+                    )
+                }
+                islandReveal.animateTo(1f, AsterMotion.islandPopSpringSpec)
+            }
+        }
+        val detailDensity = androidx.compose.ui.platform.LocalDensity.current
+        val islandLiftPx = remember(detailDensity) { with(detailDensity) { 26.dp.toPx() } }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -689,6 +734,14 @@ fun PublicationDetailScreen(
                 modifier = Modifier
                     .widthIn(max = 460.dp)
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        val p = islandReveal.value
+                        alpha = islandAlpha.value.coerceIn(0f, 1f)
+                        translationY = (1f - p) * islandLiftPx
+                        scaleX = 0.80f + 0.20f * p
+                        scaleY = 0.88f + 0.12f * p
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.85f)
+                    }
                     .testTag("detail_floating_action_island")
             ) {
                 Column(

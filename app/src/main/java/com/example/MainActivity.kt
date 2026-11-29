@@ -66,9 +66,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +101,7 @@ import com.example.ui.screens.ShelvesScreen
 import com.example.ui.screens.SystemSecurityAuthPromptSheet
 import com.example.ui.theme.AsterReaderTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: AsterViewModel by viewModels()
@@ -413,6 +417,45 @@ fun AsterReaderAppRoot(
                 val activeSub = uiState.activeSubScreen
                 val showAppleBottomDock = activeSub == null && !uiState.isBatchSelectionMode
 
+                val dockReveal = remember { androidx.compose.animation.core.Animatable(1f) }
+                val dockAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
+                val dockExitReveal = remember { androidx.compose.animation.core.Animatable(0f) }
+                var wasDockVisible by remember { mutableStateOf(showAppleBottomDock) }
+                LaunchedEffect(showAppleBottomDock, reduceMotion) {
+                    if (showAppleBottomDock && !wasDockVisible) {
+                        dockExitReveal.snapTo(0f)
+                        if (reduceMotion) {
+                            dockAlpha.snapTo(1f)
+                            dockReveal.snapTo(1f)
+                        } else {
+                            dockAlpha.snapTo(0f)
+                            dockReveal.snapTo(0f)
+                            kotlinx.coroutines.delay(25L)
+                            launch {
+                                dockAlpha.animateTo(1f, androidx.compose.animation.core.tween(150, easing = AsterMotion.EmphasizedDecelerateEasing))
+                            }
+                            dockReveal.animateTo(1f, AsterMotion.islandPopSpringSpec)
+                        }
+                    } else if (!showAppleBottomDock && wasDockVisible) {
+                        if (reduceMotion) {
+                            dockExitReveal.snapTo(0f)
+                        } else {
+                            dockExitReveal.snapTo(1f)
+                            dockExitReveal.animateTo(
+                                targetValue = 0f,
+                                animationSpec = androidx.compose.animation.core.tween(
+                                    durationMillis = 120,
+                                    easing = AsterMotion.EmphasizedAccelerateEasing
+                                )
+                            )
+                        }
+                    } else if (showAppleBottomDock) {
+                        dockAlpha.snapTo(1f)
+                        dockReveal.snapTo(1f)
+                    }
+                    wasDockVisible = showAppleBottomDock
+                }
+
                 AsterNavigationLayout(reserveNavigation = showAppleBottomDock, useRail = useNavigationRail, content = {
             val finishedBooksCount = remember(allBooks) { allBooks.count { it.statusBadge == "已读完" } }
             val activeNavStack = remember(uiState.currentTab, uiState.subScreenStack) {
@@ -630,29 +673,54 @@ fun AsterReaderAppRoot(
                     }
 
                 }, navigation = {
-                    // Compact Apple-style Floating Bottom Dock (Icon on Top, Title Below: 书库 / 书架 / 搜索)
-                    AnimatedVisibility(
-                        visible = showAppleBottomDock,
-                        enter = if (reduceMotion) EnterTransition.None else slideInVertically(
-                            animationSpec = AsterMotion.intOffsetSpatialSpec,
-                            initialOffsetY = { it }
-                        ) + fadeIn(AsterMotion.fastEffectsSpec),
-                        exit = if (reduceMotion) ExitTransition.None else slideOutVertically(
-                            animationSpec = AsterMotion.intOffsetSpatialSpec,
-                            targetOffsetY = { it }
-                        ) + fadeOut(AsterMotion.fastEffectsSpec),
-                    ) {
-                        AsterMainNavigation(useNavigationRail, uiState.currentTab, viewModel::selectMainTab,
-                            showStatsTab = uiState.showStatsTab)
+                    // 固定占位高度，不再用 AnimatedVisibility 逐帧压缩主视口引起返回跳动；仅在图形层柔和弹回。
+                    if (showAppleBottomDock) {
+                        val density = androidx.compose.ui.platform.LocalDensity.current
+                        val liftPx = remember(density) { with(density) { 16.dp.toPx() } }
+                        Box(
+                            modifier = Modifier.graphicsLayer {
+                                val p = dockReveal.value
+                                alpha = dockAlpha.value.coerceIn(0f, 1f)
+                                if (!useNavigationRail) {
+                                    translationY = (1f - p) * liftPx
+                                    val s = 0.90f + 0.10f * p
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                            }
+                        ) {
+                            AsterMainNavigation(useNavigationRail, uiState.currentTab, viewModel::selectMainTab,
+                                showStatsTab = uiState.showStatsTab)
+                        }
                     }
 
                 }, overlay = {
-                    Box(Modifier.fillMaxSize()) { androidx.compose.material3.SnackbarHost(
-                        hostState = snackbarHost,
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                            .then(if (showAppleBottomDock) Modifier else Modifier.navigationBarsPadding())
-                            .padding(horizontal = 12.dp)
-                    ) }
+                    Box(Modifier.fillMaxSize()) {
+                        if (!showAppleBottomDock && !useNavigationRail && dockExitReveal.value > 0.01f) {
+                            val density = androidx.compose.ui.platform.LocalDensity.current
+                            val yieldPx = remember(density) { with(density) { 20.dp.toPx() } }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .graphicsLayer {
+                                        val p = dockExitReveal.value.coerceIn(0f, 1f)
+                                        alpha = p
+                                        translationY = (1f - p) * yieldPx
+                                        val s = 0.92f + 0.08f * p
+                                        scaleX = s
+                                        scaleY = s
+                                    }
+                            ) {
+                                AsterMainNavigation(false, uiState.currentTab, {}, showStatsTab = uiState.showStatsTab)
+                            }
+                        }
+                        androidx.compose.material3.SnackbarHost(
+                            hostState = snackbarHost,
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                                .then(if (showAppleBottomDock) Modifier else Modifier.navigationBarsPadding())
+                                .padding(horizontal = 12.dp)
+                        )
+                    }
                 })
             }
         }

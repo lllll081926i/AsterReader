@@ -323,4 +323,35 @@ class NavigationTransitionTest {
         compose.waitForIdle()
         compose.onNodeWithText("result:novel").assertExists()
     }
+
+    @Test fun formDialogRendersSmoothlyWithAndWithoutReducedMotion() {
+        val show = mutableStateOf(true)
+        val reduceMotion = mutableStateOf(false)
+        compose.setContent {
+            CompositionLocalProvider(LocalAsterReduceMotion provides reduceMotion.value) {
+                MaterialTheme {
+                    if (show.value) {
+                        com.asterreader.core.designsystem.AsterFormDialog(
+                            onDismissRequest = { show.value = false },
+                            title = { Text("弹窗标题") },
+                            text = { Text("弹窗内容") },
+                            confirmButton = { androidx.compose.material3.TextButton(onClick = { show.value = false }) { Text("确定") } },
+                            dismissButton = { androidx.compose.material3.TextButton(onClick = { show.value = false }) { Text("取消") } }
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("弹窗标题").assertExists()
+
+        compose.runOnIdle {
+            show.value = false
+            reduceMotion.value = true
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { show.value = true }
+        compose.waitForIdle()
+        compose.onNodeWithText("弹窗内容").assertExists()
+    }
 }

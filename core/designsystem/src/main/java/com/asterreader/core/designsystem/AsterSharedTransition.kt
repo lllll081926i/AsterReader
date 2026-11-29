@@ -86,7 +86,7 @@ fun Modifier.asterSharedElement(
     if (!enabled || scopes.reduceMotion || shared == null || animated == null || key == null) {
         return this
     }
-    var isVisible by remember(key, visibleOnly) { mutableStateOf(!visibleOnly) }
+    var isVisible by remember(key, visibleOnly) { mutableStateOf(true) }
     val base = if (visibleOnly) {
         this.onVisibilityChanged(minFractionVisible = 0.001f) { visible ->
             isVisible = visible
@@ -129,7 +129,7 @@ fun Modifier.asterSharedBounds(
     if (!enabled || scopes.reduceMotion || shared == null || animated == null || key == null) {
         return this
     }
-    var isVisible by remember(key, visibleOnly) { mutableStateOf(!visibleOnly) }
+    var isVisible by remember(key, visibleOnly) { mutableStateOf(true) }
     val base = if (visibleOnly) {
         this.onVisibilityChanged(minFractionVisible = 0.001f) { visible ->
             isVisible = visible
