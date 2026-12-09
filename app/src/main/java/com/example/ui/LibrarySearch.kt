@@ -31,7 +31,7 @@ suspend fun searchLibrary(
         (request.unlocked || (!book.isVaultProtected && !book.isVaultEncrypted)) &&
             (request.status == "全部" || book.statusBadge == request.status) &&
             (request.formats.isEmpty() || book.format in request.formats) &&
-            (request.tags.isEmpty() || book.tagsCsv.split(',').any { it.trim() in request.tags }) &&
+            (request.tags.isEmpty() || book.tagsCsv.split(',', '，').any { it.trim() in request.tags }) &&
             (request.repositories.isEmpty() || book.repositoryName in request.repositories)
 
     val parents = HashMap<String, BookEntity>(books.size)
@@ -49,7 +49,7 @@ suspend fun searchLibrary(
     val sorted = when (request.sort) {
         SortOption.RECENT_READ -> matching.sortedByDescending { it.lastReadTimestamp }
         SortOption.RECENT_ADDED -> matching.sortedByDescending { it.addedAt }
-        SortOption.TITLE_AZ -> matching.sortedBy { it.title }
+        SortOption.TITLE_AZ -> matching.sortedWith { a, b -> com.example.data.local.LibraryRepository.naturalCompare(a.title, b.title) }
         SortOption.FILE_SIZE -> matching.sortedByDescending { it.sizeBytes }
         SortOption.PROGRESS -> matching.sortedByDescending { it.progressPercent }
     }

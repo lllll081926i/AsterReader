@@ -50,7 +50,17 @@ private fun PrivacySecuritySettingsScreenBody(
     }
     BackHandler(enabled = section == "pin" || !com.example.ui.components.LocalRootHandlesBack.current, onBack = back)
     val context = LocalContext.current
-    val availability = remember(context) { SystemBiometrics.availability(context) }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var availability by remember(context) { mutableStateOf(SystemBiometrics.availability(context)) }
+    DisposableEffect(owner, context) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                availability = SystemBiometrics.availability(context)
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
     val biometricReady = availability == SystemBiometrics.Availability.READY
     var pin by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
@@ -63,11 +73,14 @@ private fun PrivacySecuritySettingsScreenBody(
     }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).statusBarsPadding()
         .testTag("privacy_security_settings_screen")) {
-        AsterSubScreenHeader(when (section) { "pin" -> "应用 PIN"; "timeout" -> "自动锁定"; else -> "安全" }, back)
-        Column(Modifier.weight(1f).widthIn(max = 840.dp).fillMaxWidth()
+        com.asterreader.core.designsystem.AsterPreferenceHeader(
+            when (section) { "pin" -> "应用 PIN"; "timeout" -> "自动锁定"; else -> "安全" },
+            back
+        )
+        Column(Modifier.weight(1f).widthIn(max = com.asterreader.core.designsystem.AsterPreferenceLayout.ContentMaxWidth).fillMaxWidth()
             .align(androidx.compose.ui.Alignment.CenterHorizontally).verticalScroll(rememberScrollState()).navigationBarsPadding().imePadding()
-            .padding(horizontal = AsterLayout.PagePadding).padding(top = 4.dp, bottom = AsterLayout.BottomSpacing),
-            verticalArrangement = Arrangement.spacedBy(AsterLayout.GroupSpacing)) {
+            .padding(horizontal = AsterLayout.PagePadding).padding(top = AsterLayout.ControlSpacing, bottom = AsterLayout.PagePadding),
+            verticalArrangement = Arrangement.spacedBy(com.asterreader.core.designsystem.AsterPreferenceLayout.SectionSpacing)) {
             when (section) {
                 "pin" -> {
                     OutlinedTextField(pin, { pin = it.filter(Char::isDigit).take(8); error = null },
@@ -84,49 +97,61 @@ private fun PrivacySecuritySettingsScreenBody(
                             when {
                                 pin.length !in 4..8 -> error = "PIN 需为 4–8 位数字"
                                 pin != confirmation -> error = "两次输入不一致"
-                                else -> { viewModel.setCustomPin(pin); pin = ""; confirmation = "" }
+                                else -> {
+                                    val candidate = pin
+                                    val firstSetup = !uiState.hasCustomPin
+                                    viewModel.setCustomPin(candidate)
+                                    if (firstSetup) { pin = ""; confirmation = "" }
+                                }
                             }
                         }, primaryOnRight = true, rightEnabled = pin.length in 4..8 && pin == confirmation)
                 }
-                "timeout" -> AsterSettingsGroup {
+                "timeout" -> com.asterreader.core.designsystem.AsterPreferenceGroup {
                     val labels = listOf("立即锁定", "30 秒后", "1 分钟后", "5 分钟后", "仅息屏锁定")
                     AsterSettingsChoice(labels.map { AsterChoice(it, Icons.Outlined.Timer) },
                         labels.indexOf(uiState.autoLockPolicyLabel), { viewModel.setAutoLockPolicyLabel(labels[it]) })
                 }
                 else -> {
-                    AsterSettingsGroup("文件加密") {
-                        AsterSettingsRow("文件保险库", leadingIcon = Icons.Outlined.EnhancedEncryption,
-                            badgeText = if (uiState.fileVaultOpen) "已解锁" else if (uiState.fileVaultConfigured) "已锁定" else "未建立",
+                    com.asterreader.core.designsystem.AsterPreferenceGroup("文件加密") {
+                        com.asterreader.core.designsystem.AsterPreferenceItem("文件保险库", leadingIcon = Icons.Outlined.EnhancedEncryption,
+                            trailingText = if (uiState.fileVaultOpen) "已解锁" else if (uiState.fileVaultConfigured) "已锁定" else "未建立",
                             onClick = { viewModel.pushSubScreen(SubScreen.SettingsSection("fileVault")) })
                     }
-                    AsterSettingsGroup("身份验证") {
-                        AsterSwitchRow("应用锁", checked = uiState.isAppLockEnabled, onCheckedChange = viewModel::setAppLockEnabled)
-                        AsterGroupDivider()
-                        AsterSettingsRow("应用 PIN", leadingIcon = Icons.Outlined.Password, badgeText = if (uiState.hasCustomPin) "已设置" else "未设置",
+                    com.asterreader.core.designsystem.AsterPreferenceGroup("身份验证") {
+                        com.asterreader.core.designsystem.AsterPreferenceSwitch("应用锁", checked = uiState.isAppLockEnabled, onCheckedChange = viewModel::setAppLockEnabled)
+                        com.asterreader.core.designsystem.AsterPreferenceDivider()
+                        com.asterreader.core.designsystem.AsterPreferenceItem("应用 PIN", leadingIcon = Icons.Outlined.Password, trailingText = if (uiState.hasCustomPin) "已设置" else "未设置",
                             onClick = { viewModel.pushSubScreen(SubScreen.SecuritySection("pin")) })
-                        AsterGroupDivider()
-                        AsterSwitchRow("系统验证", subtitle = if (biometricReady) null else when (availability) {
-                            SystemBiometrics.Availability.NEEDS_ENROLLMENT -> "需先设置系统锁屏"
-                            SystemBiometrics.Availability.NO_HARDWARE -> "设备不支持"
-                            else -> "暂不可用"
-                        },
+                        com.asterreader.core.designsystem.AsterPreferenceDivider()
+                        com.asterreader.core.designsystem.AsterPreferenceSwitch(
+                            title = if (biometricReady) "系统验证" else when (availability) {
+                                SystemBiometrics.Availability.NEEDS_ENROLLMENT -> "系统验证（需先设置锁屏）"
+                                SystemBiometrics.Availability.NO_HARDWARE -> "系统验证（设备不支持）"
+                                else -> "系统验证（暂不可用）"
+                            },
                             checked = uiState.biometricUnlockEnabled && biometricReady, enabled = biometricReady,
                             onCheckedChange = viewModel::setBiometricUnlockEnabled)
                     }
-                    AsterSettingsGroup("锁定时机") {
-                        AsterSettingsRow("自动锁定", leadingIcon = Icons.Outlined.Timer, badgeText = uiState.autoLockPolicyLabel,
+                    com.asterreader.core.designsystem.AsterPreferenceGroup("锁定时机") {
+                        com.asterreader.core.designsystem.AsterPreferenceItem("自动锁定", leadingIcon = Icons.Outlined.Timer, trailingText = uiState.autoLockPolicyLabel,
                             onClick = { viewModel.pushSubScreen(SubScreen.SecuritySection("timeout")) })
-                        AsterGroupDivider()
-                        AsterSwitchRow("息屏锁定", checked = uiState.lockOnScreenOff, onCheckedChange = viewModel::setLockOnScreenOff)
-                        AsterGroupDivider()
-                        AsterSettingsRow("立即锁定", leadingIcon = Icons.Outlined.Lock, onClick = viewModel::lockAppImmediately)
+                        com.asterreader.core.designsystem.AsterPreferenceDivider()
+                        com.asterreader.core.designsystem.AsterPreferenceSwitch("息屏锁定", checked = uiState.lockOnScreenOff, onCheckedChange = viewModel::setLockOnScreenOff)
+                        com.asterreader.core.designsystem.AsterPreferenceDivider()
+                        com.asterreader.core.designsystem.AsterPreferenceItem("立即锁定", leadingIcon = Icons.Outlined.Lock, onClick = {
+                            if (uiState.isAppLockEnabled || uiState.fileVaultOpen || uiState.isVaultUnlocked) {
+                                viewModel.lockAppImmediately()
+                            } else {
+                                viewModel.showSnackbar("请先开启应用锁或解锁保险库")
+                            }
+                        })
                     }
-                    AsterSettingsGroup("内容与防窥") {
-                        AsterSettingsRow("隐藏作品", leadingIcon = Icons.Outlined.VisibilityOff, onClick = viewModel::openHiddenBooks)
-                        AsterGroupDivider()
-                        AsterSwitchRow("禁止截屏", checked = uiState.flagSecureEnabled, onCheckedChange = viewModel::setFlagSecureEnabled)
-                        AsterGroupDivider()
-                        AsterSwitchRow("隐藏任务预览", checked = uiState.hideRecentsPreview, onCheckedChange = viewModel::setHideRecentsPreview)
+                    com.asterreader.core.designsystem.AsterPreferenceGroup("内容与防窥") {
+                        com.asterreader.core.designsystem.AsterPreferenceItem("隐藏作品", leadingIcon = Icons.Outlined.VisibilityOff, onClick = viewModel::openHiddenBooks)
+                        com.asterreader.core.designsystem.AsterPreferenceDivider()
+                        com.asterreader.core.designsystem.AsterPreferenceSwitch("禁止截屏", checked = uiState.flagSecureEnabled, onCheckedChange = viewModel::setFlagSecureEnabled)
+                        com.asterreader.core.designsystem.AsterPreferenceDivider()
+                        com.asterreader.core.designsystem.AsterPreferenceSwitch("隐藏任务预览", checked = uiState.hideRecentsPreview, onCheckedChange = viewModel::setHideRecentsPreview)
                     }
                 }
             }

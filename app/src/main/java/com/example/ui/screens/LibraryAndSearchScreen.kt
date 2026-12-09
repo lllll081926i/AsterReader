@@ -174,19 +174,26 @@ fun LibraryHomeScreen(
 ) {
     val asterColors = LocalAsterColors.current
     val colorScheme = MaterialTheme.colorScheme
-    val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
     val sharedScopes = rememberAsterSharedScopes()
 
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var showAddContentSheet by remember { mutableStateOf(false) }
     var showRepoWizardDialog by remember { mutableStateOf(false) }
     var showBatchShelfPicker by remember { mutableStateOf(false) }
 
-    val filteredBooks = remember(books, uiState.libraryQuickStatusFilter) {
-        when (uiState.libraryQuickStatusFilter) {
-            "未读" -> books.filter { it.progressPercent == 0 && !it.isVaultProtected }
+    val filteredBooks = remember(books, uiState.libraryQuickStatusFilter, uiState.sortOption, uiState.isVaultUnlocked) {
+        val base = when (uiState.libraryQuickStatusFilter) {
+            "未读" -> books.filter { it.progressPercent == 0 && (!it.isVaultProtected || uiState.isVaultUnlocked) }
             "在读" -> books.filter { it.progressPercent in 1..99 }
             else -> books
+        }
+        when (uiState.sortOption) {
+            SortOption.RECENT_READ -> base.sortedByDescending { it.lastReadTimestamp }
+            SortOption.RECENT_ADDED -> base.sortedByDescending { it.addedAt }
+            SortOption.TITLE_AZ -> base.sortedWith { a, b -> com.example.data.local.LibraryRepository.naturalCompare(a.title, b.title) }
+            SortOption.FILE_SIZE -> base.sortedByDescending { it.sizeBytes }
+            SortOption.PROGRESS -> base.sortedByDescending { it.progressPercent }
         }
     }
 
@@ -266,17 +273,22 @@ fun LibraryHomeScreen(
                                 ) {
                                     Text("全选", maxLines = 1, softWrap = false)
                                 }
+                                val hasSelection = uiState.selectedBookIds.isNotEmpty()
                                 TextButton(
                                     onClick = { showBatchShelfPicker = true },
+                                    enabled = hasSelection,
                                     contentPadding = PaddingValues(horizontal = 8.dp)
                                 ) {
                                     Text("加入书架", maxLines = 1, softWrap = false)
                                 }
-                                IconButton(onClick = { viewModel.batchRemoveSelectedFromLibrary() }) {
+                                IconButton(
+                                    onClick = { viewModel.batchRemoveSelectedFromLibrary() },
+                                    enabled = hasSelection
+                                ) {
                                     Icon(
                                         imageVector = Icons.Outlined.DeleteOutline,
                                         contentDescription = "移除",
-                                        tint = colorScheme.error
+                                        tint = if (hasSelection) colorScheme.error else colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
                                     )
                                 }
                             }
@@ -441,9 +453,10 @@ fun LibraryHomeScreen(
                         .asterContentReveal(contentKey = uiState.libraryLayoutMode, ready = true)
                         .testTag("library_publication_grid")
                 ) {
-                    // 扫描进行中：一行细进度条，可点击取消
+                    // 扫描进行中：独立收集 scanProgress，避免每扫描 1 个文件就重组整个书库网格
                     if (uiState.isScanning) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
+                        item(key = "scan_progress", span = { GridItemSpan(maxLineSpan) }, contentType = "scan_banner") {
+                            val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
                             val total = scanProgress.discovered
                             val progress = if (total > 0) {
                                 (scanProgress.processed.toFloat() / total).coerceIn(0f, 1f)
@@ -478,7 +491,7 @@ fun LibraryHomeScreen(
 
                     // 1.5 最近阅读一小行胶囊条 (直接位于标题行下方、书库内容上方)
                     if (continueReadingBook != null && uiState.showRecentReading && (!continueReadingBook.isVaultProtected || uiState.isVaultUnlocked)) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
+                        item(key = "continue_reading", span = { GridItemSpan(maxLineSpan) }, contentType = "continue_pill") {
                             Surface(
                                 shape = MaterialTheme.shapes.medium,
                                 color = colorScheme.secondaryContainer.copy(alpha = 0.7f),
@@ -533,22 +546,25 @@ fun LibraryHomeScreen(
                         }
                     }
 
-                    // 2. Filter Chips Row (精简为全部/未读/在读)
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        val chips = listOf(
-                            "全部" to "全部",
-                            "未读" to "未读",
-                            "在读" to "在读 ($inProgressCount)"
-                        )
+                    // 2. Filter Chips & Sort Row
+                    item(key = "filter_chips", span = { GridItemSpan(maxLineSpan) }, contentType = "filter_row") {
+                        val chips = remember(inProgressCount) {
+                            listOf(
+                                "全部" to "全部",
+                                "未读" to "未读",
+                                "在读" to "在读 ($inProgressCount)"
+                            )
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             chips.forEach { (key, label) ->
                                 val selected = if (key == "全部") {
-                                    uiState.libraryQuickStatusFilter !in setOf("未读", "在读")
+                                    uiState.libraryQuickStatusFilter != "未读" && uiState.libraryQuickStatusFilter != "在读"
                                 } else uiState.libraryQuickStatusFilter == key
                                 val chipColor by animateColorAsState(
                                     targetValue = if (selected) colorScheme.secondaryContainer else asterColors.surfaceContainerLow,
@@ -583,6 +599,48 @@ fun LibraryHomeScreen(
                                             color = if (selected) colorScheme.onSecondaryContainer else colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                            Box {
+                                Surface(
+                                    onClick = { showSortMenu = true },
+                                    shape = CircleShape,
+                                    color = asterColors.surfaceContainerLow,
+                                    modifier = Modifier.heightIn(min = AsterLayout.TouchTarget)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.Sort,
+                                            contentDescription = "排序",
+                                            tint = colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = uiState.sortOption.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                                DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                    SortOption.entries.forEach { option ->
+                                        DropdownMenuItem(
+                                            text = { Text(option.label) },
+                                            trailingIcon = if (uiState.sortOption == option) ({
+                                                Icon(Icons.Filled.Check, null, tint = colorScheme.primary)
+                                            }) else null,
+                                            onClick = {
+                                                viewModel.setSortOption(option)
+                                                showSortMenu = false
+                                            }
                                         )
                                     }
                                 }
@@ -689,8 +747,10 @@ fun LibraryHomeScreen(
                                             sharedScopes = sharedScopes,
                                             shareCover = shareCover,
                                             onClick = onBookTap,
+                                            onLongClick = { viewModel.enterBatchSelection(book.id) },
                                             onReadClick = {
-                                                viewModel.openBookReader(
+                                                if (uiState.isBatchSelectionMode) viewModel.toggleBookBatchSelection(book.id)
+                                                else viewModel.openBookReader(
                                                     bookId = book.id,
                                                     preferDualPageOnTablet = isExpandedTablet
                                                 )
@@ -705,8 +765,10 @@ fun LibraryHomeScreen(
                                             sharedScopes = sharedScopes,
                                             shareCover = shareCover,
                                             onClick = onBookTap,
+                                            onLongClick = { viewModel.enterBatchSelection(book.id) },
                                             onReadClick = {
-                                                viewModel.openBookReader(
+                                                if (uiState.isBatchSelectionMode) viewModel.toggleBookBatchSelection(book.id)
+                                                else viewModel.openBookReader(
                                                     bookId = book.id,
                                                     preferDualPageOnTablet = isExpandedTablet
                                                 )
@@ -1181,6 +1243,7 @@ private fun PublicationListRowCard(
     sharedScopes: AsterSharedScopes,
     shareCover: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     onReadClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1195,7 +1258,7 @@ private fun PublicationListRowCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.medium)
-            .asterCardInteraction(onClick = onClick)
+            .asterCardInteraction(onClick = onClick, onLongClick = onLongClick)
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -1292,6 +1355,7 @@ private fun PublicationGalleryCard(
     sharedScopes: AsterSharedScopes,
     shareCover: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     onReadClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1306,7 +1370,7 @@ private fun PublicationGalleryCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.large)
-            .asterCardInteraction(onClick = onClick)
+            .asterCardInteraction(onClick = onClick, onLongClick = onLongClick)
     ) {
         Row(
             modifier = Modifier.padding(16.dp),
@@ -1684,7 +1748,7 @@ private fun TabletSupportingDetailPane(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "第 ${animatedBook.currentPage} / ${animatedBook.totalPages} 页",
+                            text = if (animatedBook.totalPages > 0) "第 ${animatedBook.currentPage} / ${animatedBook.totalPages} 页" else "未建立页数索引",
                             style = MaterialTheme.typography.labelSmall,
                             color = colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1720,7 +1784,7 @@ private fun TabletSupportingDetailPane(
                                 .weight(1f)
                                 .heightIn(min = AsterLayout.TouchTarget)
                                 .clip(CircleShape)
-                                .clickable { onStartReading(animatedBook.currentPage) }
+                                .clickable { onStartReading(null) }
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1782,20 +1846,15 @@ fun SearchAndFilterScreen(
         uiState.sortOption, uiState.searchStatusFilter, uiState.searchFormatFilters,
         uiState.searchTagFilters, uiState.searchStorageFilters, uiState.isVaultUnlocked)
     val searchOwner = LocalLifecycleOwner.current
-    val results by androidx.compose.runtime.produceState<Pair<Pair<com.example.ui.LibrarySearchRequest,
-        Pair<List<BookEntity>, List<AnnotationEntity>>>, com.example.ui.LibrarySearchResult>?>(null, books, annotations, request, searchOwner) {
+    // 保留上一帧结果直到防抖计算完成，消除输入/点选筛选时的清屏闪烁与无用状态重组。
+    var latestResult by remember { mutableStateOf<com.example.ui.LibrarySearchResult?>(null) }
+    androidx.compose.runtime.LaunchedEffect(books, annotations, request, searchOwner) {
         searchOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            try {
-                kotlinx.coroutines.delay(120)
-                val result = com.example.ui.searchLibrary(books, annotations, request)
-                value = (request to (books to annotations)) to result
-                kotlinx.coroutines.awaitCancellation()
-            } finally { value = null }
+            if (latestResult != null) kotlinx.coroutines.delay(100)
+            latestResult = com.example.ui.searchLibrary(books, annotations, request)
         }
     }
-    val currentResult = results?.takeIf {
-        it.first.first == request && it.first.second.first === books && it.first.second.second === annotations
-    }?.second
+    val currentResult = latestResult
     val matchingBooks = currentResult?.books.orEmpty()
     val matchingAnnotations = currentResult?.annotations.orEmpty()
 
@@ -1845,12 +1904,26 @@ fun SearchAndFilterScreen(
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = "搜索",
-                        tint = colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    if (uiState.activeSubScreen is SubScreen.Search) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.asterHeaderAction().testTag("search_back_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "返回",
+                                tint = colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "搜索",
+                            tint = colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
 
                     Spacer(modifier = Modifier.width(8.dp))
 
@@ -1924,7 +1997,7 @@ fun SearchAndFilterScreen(
                 .fillMaxSize()
                 .align(Alignment.CenterHorizontally)
                 .asterContentReveal(
-                    contentKey = Triple(searchScopeTab, uiState.searchQuery, uiState.activeFilterCount),
+                    contentKey = currentResult,
                     ready = currentResult != null
                 )
                 .testTag("search_results"),
@@ -2285,10 +2358,15 @@ fun SearchAndFilterScreen(
                     color = asterColors.surfaceContainer.copy(alpha = 0.65f),
                     border = BorderStroke(0.5.dp, colorScheme.outlineVariant.copy(alpha = 0.3f))
                 ) {
+                    val filterResultLabel = if (searchScopeTab == "书签与笔记") {
+                        "查看 ${matchingAnnotations.size} 条"
+                    } else {
+                        "查看 ${matchingBooks.size} 本"
+                    }
                     AsterPairedActions(
                         leftLabel = "重置", leftIcon = Icons.Outlined.RestartAlt,
                         onLeft = viewModel::resetAllSearchFilters,
-                        rightLabel = "查看 ${matchingBooks.size} 本", rightIcon = Icons.Outlined.FilterAlt,
+                        rightLabel = filterResultLabel, rightIcon = Icons.Outlined.FilterAlt,
                         onRight = { showFilterSheet = false }, primaryOnRight = true,
                         modifier = Modifier.fillMaxWidth().padding(16.dp).testTag("apply_filter_sheet_btn")
                     )
@@ -2484,13 +2562,16 @@ private fun SearchBookResultCard(
                         )
                     }
 
-                    Text(
-                        text = "${book.author} · ${book.series}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    val subLine = listOf(book.author, book.series).filter(String::isNotBlank).joinToString(" · ")
+                    if (subLine.isNotEmpty()) {
+                        Text(
+                            text = subLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2616,20 +2697,22 @@ private fun SearchAnnotationResultCard(
                 )
             }
 
-            Text(
-                text = "“${annotation.quoteText}”",
-                style = MaterialTheme.typography.bodySmall,
-                color = colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (annotation.quoteText.isNotBlank()) {
+                Text(
+                    text = annotation.quoteText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             if (annotation.noteText.isNotBlank()) {
                 Text(
                     text = annotation.noteText,
                     style = MaterialTheme.typography.labelSmall,
                     color = colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }

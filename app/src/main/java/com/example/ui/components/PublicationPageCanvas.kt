@@ -122,6 +122,7 @@ fun PublicationPageCanvas(
     coverSingle: Boolean = true,
     rightToLeft: Boolean = mode == ReaderLayoutMode.RTL_PAGER,
     fitMode: String = "适合屏幕",
+    pageGapDp: Int = 0,
     preloadBefore: Int = 3,
     preloadAfter: Int = 6,
     initialScale: Float = 1f,
@@ -147,6 +148,8 @@ fun PublicationPageCanvas(
     var zoomScale by remember(publicationId, page) { mutableFloatStateOf(initialScale.coerceIn(1f, 4f)) }
     var panX by remember(publicationId, page) { mutableFloatStateOf(initialPanX) }
     var panY by remember(publicationId, page) { mutableFloatStateOf(initialPanY) }
+    // 按 (publicationId, mode) 隔离缩放页集合，避免切模式或回收 item 后残留 true 锁死滚动
+    val zoomedPages = remember(publicationId, mode) { mutableStateMapOf<Int, Boolean>() }
     val canvasCoordinates = remember { ReaderCoordinates() }
     val currentZoomScale by rememberUpdatedState(zoomScale)
     val currentPanX by rememberUpdatedState(panX)
@@ -202,6 +205,7 @@ fun PublicationPageCanvas(
         LaunchedEffect(page, seekSequence) {
             if (page != lastReported || consumedSeek != seekSequence) {
                 consumedSeek = seekSequence
+                zoomedPages.clear()
                 programmaticScroll = true
                 try {
                     val target = (page - 1).coerceIn(0, totalPages - 1)
@@ -249,11 +253,14 @@ fun PublicationPageCanvas(
         }
         LazyColumn(
             state = list,
-            userScrollEnabled = zoomScale <= 1.01f,
+            userScrollEnabled = zoomScale <= 1.01f && zoomedPages.isEmpty(),
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(0.dp)
+            verticalArrangement = Arrangement.spacedBy(pageGapDp.coerceIn(0, 24).dp)
         ) {
             items(totalPages, key = { it }, contentType = { "comic_page" }) { index ->
+                androidx.compose.runtime.DisposableEffect(publicationId, mode, index) {
+                    onDispose { zoomedPages.remove(index + 1) }
+                }
                 DocumentPage(
                     publicationId = publicationId,
                     page = index + 1,
@@ -278,7 +285,10 @@ fun PublicationPageCanvas(
                     startScale = if (index == page - 1) initialScale else 1f,
                     startPanX = if (index == page - 1) initialPanX else 0f,
                     startPanY = if (index == page - 1) initialPanY else 0f,
-                    onZoomChanged = { scale, x, y -> if (index + 1 == page) { zoomScale = scale; panX = x; panY = y } }
+                    onZoomChanged = { scale, x, y ->
+                        if (scale > 1.01f) zoomedPages[index + 1] = true else zoomedPages.remove(index + 1)
+                        if (index + 1 == page) { zoomScale = scale; panX = x; panY = y }
+                    }
                 )
             }
         }
@@ -295,7 +305,14 @@ fun PublicationPageCanvas(
         LaunchedEffect(page, seekSequence, spreads) {
             if (page != lastReported || consumedSeek != seekSequence) {
                 consumedSeek = seekSequence
-                pager.scrollToPage(spreads.indexOf(page))
+                zoomedPages.clear()
+                val targetIndex = spreads.indexOf(page)
+                val delta = kotlin.math.abs(targetIndex - pager.currentPage)
+                if (delta == 1 && !reduceMotion) {
+                    pager.animateScrollToPage(targetIndex, animationSpec = AsterMotion.fastSpatialSpec)
+                } else {
+                    pager.scrollToPage(targetIndex)
+                }
             }
         }
         LaunchedEffect(pager, spreads) {
@@ -315,7 +332,7 @@ fun PublicationPageCanvas(
         }
         HorizontalPager(
             state = pager,
-            userScrollEnabled = zoomScale <= 1.01f,
+            userScrollEnabled = zoomScale <= 1.01f && zoomedPages.isEmpty(),
             reverseLayout = rightToLeft,
             beyondViewportPageCount = 1,
             modifier = Modifier.fillMaxSize()
@@ -323,6 +340,9 @@ fun PublicationPageCanvas(
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 for (number in spreads.pages(index).let { if (rightToLeft) it.reversed() else it }) {
                     if (number <= totalPages) {
+                        androidx.compose.runtime.DisposableEffect(publicationId, mode, number) {
+                            onDispose { zoomedPages.remove(number) }
+                        }
                         DocumentPage(
                             publicationId = publicationId,
                             page = number,
@@ -337,7 +357,7 @@ fun PublicationPageCanvas(
                                 scope.launch {
                                     if (pager.currentPage < pager.pageCount - 1) {
                                         if (reduceMotion) pager.scrollToPage(pager.currentPage + 1)
-                                        else pager.animateScrollToPage(pager.currentPage + 1)
+                                        else pager.animateScrollToPage(pager.currentPage + 1, animationSpec = AsterMotion.defaultSpatialSpec)
                                     } else {
                                         onNextPage()
                                     }
@@ -347,7 +367,7 @@ fun PublicationPageCanvas(
                                 scope.launch {
                                     if (pager.currentPage > 0) {
                                         if (reduceMotion) pager.scrollToPage(pager.currentPage - 1)
-                                        else pager.animateScrollToPage(pager.currentPage - 1)
+                                        else pager.animateScrollToPage(pager.currentPage - 1, animationSpec = AsterMotion.defaultSpatialSpec)
                                     } else {
                                         onPrevPage()
                                     }
@@ -364,7 +384,10 @@ fun PublicationPageCanvas(
                             startScale = if (number == page) initialScale else 1f,
                             startPanX = if (number == page) initialPanX else 0f,
                             startPanY = if (number == page) initialPanY else 0f,
-                            onZoomChanged = { scale, x, y -> if (number == page) { zoomScale = scale; panX = x; panY = y } }
+                            onZoomChanged = { scale, x, y ->
+                                if (scale > 1.01f) zoomedPages[number] = true else zoomedPages.remove(number)
+                                if (number == page) { zoomScale = scale; panX = x; panY = y }
+                            }
                         )
                     }
                 }
@@ -402,8 +425,13 @@ private fun DocumentPage(
     startPanY: Float,
     onZoomChanged: (Float, Float, Float) -> Unit
 ) {
-    var scale by remember(publicationId, page, resetToken) { mutableFloatStateOf(startScale.coerceIn(1f, 4f)) }
-    var translation by remember(publicationId, page, resetToken) { mutableStateOf(Offset.Zero) }
+    val reduceMotion = LocalAsterReduceMotion.current
+    val zoomScope = rememberCoroutineScope()
+    val scaleAnim = remember(publicationId, page, resetToken) { androidx.compose.animation.core.Animatable(startScale.coerceIn(1f, 4f)) }
+    val txAnim = remember(publicationId, page, resetToken) { androidx.compose.animation.core.Animatable(0f) }
+    val tyAnim = remember(publicationId, page, resetToken) { androidx.compose.animation.core.Animatable(0f) }
+    val scale = scaleAnim.value
+    val translation = Offset(txAnim.value, tyAnim.value)
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val coordinates = remember { ReaderCoordinates() }
     val currentTapZone by rememberUpdatedState(tapZone)
@@ -419,36 +447,44 @@ private fun DocumentPage(
         if (consumedZoom != zoomCommand.sequence) {
             consumedZoom = zoomCommand.sequence
             if (active) {
-                scale = if (zoomCommand.delta == 0f) 1f else (scale + zoomCommand.delta).coerceIn(1f, 4f)
-                val limitX = viewport.width * (scale - 1f) / 2f
-                val limitY = viewport.height * (scale - 1f) / 2f
-                translation = Offset(translation.x.coerceIn(-limitX, limitX), translation.y.coerceIn(-limitY, limitY))
+                val targetScale = if (zoomCommand.delta == 0f) 1f else (scaleAnim.value + zoomCommand.delta).coerceIn(1f, 4f)
+                val limitX = viewport.width * (targetScale - 1f) / 2f
+                val limitY = viewport.height * (targetScale - 1f) / 2f
+                val targetTx = if (targetScale <= 1.01f) 0f else txAnim.value.coerceIn(-limitX, limitX)
+                val targetTy = if (targetScale <= 1.01f) 0f else tyAnim.value.coerceIn(-limitY, limitY)
+                if (reduceMotion) {
+                    scaleAnim.snapTo(targetScale); txAnim.snapTo(targetTx); tyAnim.snapTo(targetTy)
+                } else {
+                    launch { scaleAnim.animateTo(targetScale, AsterMotion.fastSpatialSpec) }
+                    launch { txAnim.animateTo(targetTx, AsterMotion.fastSpatialSpec) }
+                    launch { tyAnim.animateTo(targetTy, AsterMotion.fastSpatialSpec) }
+                }
             }
         }
     }
     val reportZoom by rememberUpdatedState(onZoomChanged)
     LaunchedEffect(publicationId, page, resetToken) {
         snapshotFlow {
-            val limitX = viewport.width * (scale - 1f) / 2f
-            val limitY = viewport.height * (scale - 1f) / 2f
-            Triple(scale, if (limitX > 0f) translation.x / limitX else 0f,
-                if (limitY > 0f) translation.y / limitY else 0f)
+            val s = scaleAnim.value
+            val limitX = viewport.width * (s - 1f) / 2f
+            val limitY = viewport.height * (s - 1f) / 2f
+            Triple(s, if (limitX > 0f) txAnim.value / limitX else 0f,
+                if (limitY > 0f) tyAnim.value / limitY else 0f)
         }.distinctUntilChanged().collect { (zoom, x, y) -> reportZoom(zoom, x, y) }
     }
 
-    // 缩放后的像素预算：放大越多，请求越高分辨率，避免位图被拉伸糊化
-    val maxPixels = remember(scale, page) {
-        when {
-            scale >= 2.5f -> 6_000_000
-            scale >= 1.5f -> 4_000_000
-            else -> 2_500_000
+    // 保持 2.5M 原生清晰度（配合底层 RGB_565 内存已砍半），仅在跨过离散缩放档位时才重新计算
+    val maxPixels by remember(page) {
+        androidx.compose.runtime.derivedStateOf {
+            when {
+                scaleAnim.value >= 2.5f -> 4_500_000
+                scaleAnim.value >= 1.5f -> 3_500_000
+                else -> 2_500_000
+            }
         }
     }
 
-    // 触点中心缩放 + 平移：缩放前后让触点下的像素保持不动。
-    // 注意：这里不能用 detectTransformGestures —— 它会把单指拖动也一并消费掉，
-    // 导致外层 LazyColumn 收不到滚动事件，条漫模式完全划不动。
-    // 所以只在「双指」或「已经放大」时拦截手势，单指拖动在 1x 时交给滚动容器。
+    // 触点中心缩放 + 平移：缩放前后让触点下的像素保持不动；手势中实时 snapTo 零延迟跟手。
     val transformModifier = Modifier.pointerInput(publicationId, page, resetToken) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
@@ -459,21 +495,27 @@ private fun DocumentPage(
                 val pressedCount = event.changes.count { it.pressed }
                 val zoomChange = event.calculateZoom()
                 val panChange = event.calculatePan()
-                val shouldHandle = pressedCount > 1 || scale > 1.01f
+                val curScale = scaleAnim.value
+                val shouldHandle = pressedCount > 1 || curScale > 1.01f
                 if (shouldHandle && (zoomChange != 1f || panChange != Offset.Zero)) {
                     if (viewport.width == 0 || viewport.height == 0) break
-                    val newScale = (scale * zoomChange).coerceIn(1f, 4f)
-                    val factor = newScale / scale
+                    val newScale = (curScale * zoomChange).coerceIn(1f, 4f)
+                    val factor = newScale / curScale
                     val centroid = event.calculateCentroid(useCurrent = true)
                     val center = Offset(viewport.width / 2f, viewport.height / 2f)
                     val c = centroid - center
-                    var next = c - (c - translation) * factor + panChange
+                    val curTrans = Offset(txAnim.value, tyAnim.value)
+                    var next = c - (c - curTrans) * factor + panChange
                     val limitX = viewport.width * (newScale - 1) / 2
                     val limitY = viewport.height * (newScale - 1) / 2
                     next = Offset(next.x.coerceIn(-limitX, limitX), next.y.coerceIn(-limitY, limitY))
-                    if (newScale != scale || next != translation) {
-                        scale = newScale
-                        translation = if (newScale <= 1.01f) Offset.Zero else next
+                    val finalTrans = if (newScale <= 1.01f) Offset.Zero else next
+                    if (newScale != curScale || finalTrans != curTrans) {
+                        zoomScope.launch {
+                            scaleAnim.snapTo(newScale)
+                            txAnim.snapTo(finalTrans.x)
+                            tyAnim.snapTo(finalTrans.y)
+                        }
                     }
                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                 }
@@ -483,10 +525,11 @@ private fun DocumentPage(
 
     // 恢复缩放状态时同步还原平移比例
     LaunchedEffect(viewport, startScale) {
-        if (viewport.width > 0 && scale > 1.01f && translation == Offset.Zero) {
-            val limitX = viewport.width * (scale - 1) / 2
-            val limitY = viewport.height * (scale - 1) / 2
-            translation = Offset(startPanX * limitX, startPanY * limitY)
+        if (viewport.width > 0 && scaleAnim.value > 1.01f && txAnim.value == 0f && tyAnim.value == 0f) {
+            val limitX = viewport.width * (scaleAnim.value - 1) / 2
+            val limitY = viewport.height * (scaleAnim.value - 1) / 2
+            txAnim.snapTo(startPanX * limitX)
+            tyAnim.snapTo(startPanY * limitY)
         }
     }
 
@@ -526,9 +569,9 @@ private fun DocumentPage(
     }
     LaunchedEffect(ready) { if (ready != null) shown = ready }
 
-    val fade by animateFloatAsState(
+    val fadeState = if (vertical) null else animateFloatAsState(
         targetValue = if (displayed != null) 1f else 0f,
-        animationSpec = AsterMotion.effectsSpec(LocalAsterReduceMotion.current),
+        animationSpec = AsterMotion.effectsSpec(reduceMotion),
         label = "page-fade"
     )
 
@@ -554,24 +597,41 @@ private fun DocumentPage(
                     onDoubleTap = { tapOffset ->
                         if (currentTapZone(coordinates.rootX(tapOffset.x)) == ReaderTapZone.CENTER) {
                             // 中央连续点击逐次切换工具栏，不进入双击缩放判定。
-                        } else if (scale > 1.01f) {
-                            scale = 1f
-                            translation = Offset.Zero
+                        } else if (scaleAnim.value > 1.01f) {
+                            zoomScope.launch {
+                                if (reduceMotion) {
+                                    scaleAnim.snapTo(1f); txAnim.snapTo(0f); tyAnim.snapTo(0f)
+                                } else {
+                                    launch { scaleAnim.animateTo(1f, AsterMotion.fastSpatialSpec) }
+                                    launch { txAnim.animateTo(0f, AsterMotion.fastSpatialSpec) }
+                                    launch { tyAnim.animateTo(0f, AsterMotion.fastSpatialSpec) }
+                                }
+                            }
                         } else {
-                            scale = 2.2f
+                            val targetScale = 2.2f
                             val centerX = viewport.width / 2f
                             val centerY = viewport.height / 2f
-                            val offsetX = (centerX - tapOffset.x) * (scale - 1)
-                            val offsetY = (centerY - tapOffset.y) * (scale - 1)
-                            val limitX = viewport.width * (scale - 1) / 2
-                            val limitY = viewport.height * (scale - 1) / 2
-                            translation = Offset(offsetX.coerceIn(-limitX, limitX), offsetY.coerceIn(-limitY, limitY))
+                            val offsetX = (centerX - tapOffset.x) * (targetScale - 1)
+                            val offsetY = (centerY - tapOffset.y) * (targetScale - 1)
+                            val limitX = viewport.width * (targetScale - 1) / 2
+                            val limitY = viewport.height * (targetScale - 1) / 2
+                            val targetX = offsetX.coerceIn(-limitX, limitX)
+                            val targetY = offsetY.coerceIn(-limitY, limitY)
+                            zoomScope.launch {
+                                if (reduceMotion) {
+                                    scaleAnim.snapTo(targetScale); txAnim.snapTo(targetX); tyAnim.snapTo(targetY)
+                                } else {
+                                    launch { scaleAnim.animateTo(targetScale, AsterMotion.fastSpatialSpec) }
+                                    launch { txAnim.animateTo(targetX, AsterMotion.fastSpatialSpec) }
+                                    launch { tyAnim.animateTo(targetY, AsterMotion.fastSpatialSpec) }
+                                }
+                            }
                         }
                     },
                     onTap = { tapOffset ->
                         val x = coordinates.rootX(tapOffset.x)
                         val zone = currentTapZone(x)
-                        if (zone != ReaderTapZone.CENTER && scale <= 1.01f && !vertical) {
+                        if (zone != ReaderTapZone.CENTER && scaleAnim.value <= 1.01f && !vertical) {
                             val left = zone == ReaderTapZone.LEFT
                             if (left == currentRightToLeft) nextPage() else previousPage()
                         }
@@ -595,39 +655,29 @@ private fun DocumentPage(
                     val original = nativeSize(bitmap)
                     fitRect(box, original?.first ?: bitmap.width, original?.second ?: bitmap.height, vertical, fitMode == "原始比例")
                 }
-                // 垂直滚动的 item 有 heightIn(min = 320.dp)：短图会被外层 Box 居中，
-                // 这里把绘制矩形同步下移，保证高清条带与整页位图严丝合缝。
-                val regionRect = if (vertical && box.height > fitted.height) {
-                    val dy = (box.height - fitted.height) / 2f
-                    Rect(fitted.left, fitted.top + dy, fitted.right, fitted.bottom + dy)
-                } else fitted
                 val layer = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        alpha = if (vertical) 1f else fade
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = translation.x
-                        translationY = translation.y
+                        alpha = fadeState?.value ?: 1f
+                        scaleX = scaleAnim.value
+                        scaleY = scaleAnim.value
+                        translationX = txAnim.value
+                        translationY = tyAnim.value
                     }
 
-                // 放大时请求可见条带的原始分辨率，覆盖在整页位图之上
+                // 放大时请求可见条带的原始分辨率，与整页位图共用同一套 fitted 矩形，绝不双重偏移
                 val detail = rememberRegion(
                     loadRegion = loadRegion,
                     page = page,
                     scale = scale,
                     translation = translation,
                     box = box,
-                    fitted = regionRect,
-                    // 上下滚动（条漫，默认模式）同样支持放大后的高清条带，
-                    // 之前只在翻页模式启用，导致默认阅读模式下长图放大仍然发糊。
+                    fitted = fitted,
                     enabled = box.width > 0
                 )
 
                 val detailImage = remember(detail?.bitmap) { detail?.bitmap?.asImageBitmap() }
 
-                // 整页位图与高清条带叠加在同一坐标系：两者使用完全一致的
-                // graphicsLayer（缩放 / 平移 / 淡入），避免放大后错位。
                 Canvas(
                     modifier = layer.semantics {
                         contentDescription = "第 $page 页"
@@ -635,12 +685,19 @@ private fun DocumentPage(
                         customActions = listOf(
                             CustomAccessibilityAction("上一页") { onPrev(); true },
                             CustomAccessibilityAction("下一页") { onNext(); true },
-                            CustomAccessibilityAction("放大") { scale = (scale + 0.5f).coerceAtMost(4f); true },
-                            CustomAccessibilityAction("缩小") { scale = (scale - 0.5f).coerceAtLeast(1f); translation = Offset.Zero; true }
+                            CustomAccessibilityAction("放大") {
+                                zoomScope.launch { scaleAnim.snapTo((scaleAnim.value + 0.5f).coerceAtMost(4f)) }; true
+                            },
+                            CustomAccessibilityAction("缩小") {
+                                zoomScope.launch {
+                                    scaleAnim.snapTo((scaleAnim.value - 0.5f).coerceAtLeast(1f))
+                                    txAnim.snapTo(0f); tyAnim.snapTo(0f)
+                                }; true
+                            }
                         )
                     }
                 ) {
-                    val bitmapQuality = if (scale > 1.05f) androidx.compose.ui.graphics.FilterQuality.Medium
+                    val bitmapQuality = if (scaleAnim.value > 1.05f) androidx.compose.ui.graphics.FilterQuality.Medium
                         else androidx.compose.ui.graphics.FilterQuality.Low
                     drawImage(
                         image = pageImage,
@@ -651,10 +708,10 @@ private fun DocumentPage(
                     detail?.let { band ->
                         drawImage(
                             image = detailImage!!,
-                            dstOffset = IntOffset(regionRect.left.roundToInt(), (regionRect.top + regionRect.height * band.top).roundToInt()),
+                            dstOffset = IntOffset(fitted.left.roundToInt(), (fitted.top + fitted.height * band.top).roundToInt()),
                             dstSize = IntSize(
-                                regionRect.width.roundToInt(),
-                                (regionRect.height * (band.bottom - band.top)).roundToInt().coerceAtLeast(1)
+                                fitted.width.roundToInt(),
+                                (fitted.height * (band.bottom - band.top)).roundToInt().coerceAtLeast(1)
                             ),
                             filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium
                         )
@@ -714,7 +771,7 @@ private fun rememberRegion(
         try {
         delay(180)
         val height = ((quantizedBottom - quantizedTop) * fitted.height * zoom).roundToInt().coerceAtLeast(1)
-        val pixels = (box.width * height * 1.6f).roundToInt().coerceIn(1_500_000, 12_000_000)
+        val pixels = (box.width * height * 1.25f).roundToInt().coerceIn(1_200_000, 4_500_000)
         value = try {
             loadRegion(page, quantizedTop, quantizedBottom, pixels)
                 ?.let { DetailBand(it, quantizedTop, quantizedBottom) }
@@ -742,9 +799,10 @@ private fun fitRect(
         return Rect(left, top, left + imageWidth, top + imageHeight)
     }
     if (vertical) {
-        // 条漫按宽度铺满，高度由图片比例决定
+        // 条漫按宽度铺满；短图高度小于最小容器高度时由 fitRect 统一居中，保证整页与高清条带坐标系 100% 重合
         val height = box.width.toFloat() * imageHeight / imageWidth
-        return Rect(0f, 0f, box.width.toFloat(), height)
+        val top = if (box.height > height) (box.height - height) / 2f else 0f
+        return Rect(0f, top, box.width.toFloat(), top + height)
     }
     val scale = minOf(box.width.toFloat() / imageWidth, box.height.toFloat() / imageHeight)
     val width = imageWidth * scale

@@ -370,22 +370,33 @@ fun AsterBookCover(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val surfaceColor = LocalAsterColors.current.surfaceContainerHigh
     if (coverUrl.isNotBlank()) {
         // 兼容历史数据：裸文件路径补全 file:// 前缀，否则 Coil 无法识别
         val model = if (coverUrl.contains("://")) coverUrl else "file://$coverUrl"
         val protectedCover = coverUrl.startsWith("vault-cover://")
-        val request = remember(context, model, protectedCover) { ImageRequest.Builder(context)
+        val request = remember(context, model, protectedCover) {
+            ImageRequest.Builder(context)
                 .data(model)
+                .allowRgb565(true)
                 .crossfade(false)
                 .diskCachePolicy(if (protectedCover) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
                 .memoryCachePolicy(if (protectedCover) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
-                .build() }
-        var hasImage by remember(model) { mutableStateOf(false) }
-        Box(modifier) {
-            if (!hasImage) VectorBookCoverFallback(title = title, format = format, modifier = Modifier.fillMaxSize())
-            AsyncImage(model = request, contentDescription = title, contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(), onLoading = { hasImage = false },
-                onError = { hasImage = false }, onSuccess = { hasImage = true })
+                .build()
+        }
+        var loadFailed by remember(model) { mutableStateOf(false) }
+        Box(modifier.background(surfaceColor)) {
+            if (loadFailed) {
+                VectorBookCoverFallback(title = title, format = format, modifier = Modifier.fillMaxSize())
+            } else {
+                AsyncImage(
+                    model = request,
+                    contentDescription = title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    onError = { loadFailed = true }
+                )
+            }
         }
     } else {
         VectorBookCoverFallback(title = title, format = format, modifier = modifier)
@@ -481,129 +492,5 @@ fun VectorBookCoverFallback(
                 color = primary.copy(alpha = 0.7f)
             )
         }
-    }
-}
-
-/**
- * 5. Manga Page Artwork with Offline Line-Art Manga Panel Fallback
- * Ensures both hotlinked manga pages and procedural pages (1..121) look like authentic manga spreads.
- */
-@Composable
-fun MangaPageCanvas(
-    imageUrl: String,
-    pageNumber: Int,
-    chapterTitle: String,
-    dialogueLine: String = "",
-    isDarkCanvas: Boolean = true,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    Box(modifier = modifier) {
-        SubcomposeAsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(imageUrl)
-                .crossfade(true)
-                .build(),
-            contentDescription = chapterTitle,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-            loading = {
-                OfflineMangaPanelsVector(
-                    pageNumber = pageNumber,
-                    chapterTitle = chapterTitle,
-                    isDarkCanvas = isDarkCanvas,
-                    modifier = Modifier.fillMaxSize()
-                )
-            },
-            error = {
-                OfflineMangaPanelsVector(
-                    pageNumber = pageNumber,
-                    chapterTitle = chapterTitle,
-                    isDarkCanvas = isDarkCanvas,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        )
-    }
-}
-
-@Composable
-private fun OfflineMangaPanelsVector(
-    pageNumber: Int,
-    chapterTitle: String,
-    isDarkCanvas: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val bgColor = if (isDarkCanvas) Color(0xFF1A1C1B) else Color(0xFFFBF9F5)
-    val inkColor = if (isDarkCanvas) Color(0xFFE1E3DF) else Color(0xFF191C1B)
-
-    Canvas(modifier = modifier.background(bgColor)) {
-        val w = size.width
-        val h = size.height
-        val pad = 18.dp.toPx()
-        val strokePanel = Stroke(width = 2.dp.toPx())
-        val strokeFine = Stroke(width = 1.dp.toPx())
-
-        // Top Panel (Cinematic wide landscape panel)
-        val topH = h * 0.32f
-        drawRect(
-            color = inkColor.copy(alpha = 0.8f),
-            topLeft = Offset(pad, pad),
-            size = Size(w - pad * 2, topH),
-            style = strokePanel
-        )
-        // Mountain/forest silhouette lines inside top panel
-        val mountainPath = Path().apply {
-            moveTo(pad, pad + topH * 0.78f)
-            lineTo(pad + w * 0.25f, pad + topH * 0.35f)
-            lineTo(pad + w * 0.48f, pad + topH * 0.62f)
-            lineTo(pad + w * 0.72f, pad + topH * 0.25f)
-            lineTo(w - pad, pad + topH * 0.70f)
-        }
-        drawPath(path = mountainPath, color = inkColor.copy(alpha = 0.55f), style = strokePanel)
-
-        // Middle Asymmetric Diagonal Panels
-        val midTop = pad * 1.8f + topH
-        val midH = h * 0.34f
-        val splitX = w * (if (pageNumber % 2 == 0) 0.56f else 0.44f)
-
-        drawRect(
-            color = inkColor.copy(alpha = 0.8f),
-            topLeft = Offset(pad, midTop),
-            size = Size(splitX - pad * 1.4f, midH),
-            style = strokePanel
-        )
-        drawRect(
-            color = inkColor.copy(alpha = 0.8f),
-            topLeft = Offset(splitX, midTop),
-            size = Size(w - splitX - pad, midH),
-            style = strokePanel
-        )
-
-        // Concentric magic circle / speed lines inside middle right panel
-        val mCx = splitX + (w - splitX - pad) / 2f
-        val mCy = midTop + midH / 2f
-        drawCircle(
-            color = inkColor.copy(alpha = 0.4f),
-            radius = (w - splitX - pad) * 0.34f,
-            center = Offset(mCx, mCy),
-            style = strokeFine
-        )
-        drawCircle(
-            color = inkColor.copy(alpha = 0.25f),
-            radius = (w - splitX - pad) * 0.20f,
-            center = Offset(mCx, mCy),
-            style = strokeFine
-        )
-
-        // Bottom Wide Panel
-        val botTop = midTop + midH + pad * 0.8f
-        val botH = (h - botTop - pad).coerceAtLeast(40f)
-        drawRect(
-            color = inkColor.copy(alpha = 0.8f),
-            topLeft = Offset(pad, botTop),
-            size = Size(w - pad * 2, botH),
-            style = strokePanel
-        )
     }
 }

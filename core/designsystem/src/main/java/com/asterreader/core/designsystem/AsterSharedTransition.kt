@@ -86,25 +86,17 @@ fun Modifier.asterSharedElement(
     if (!enabled || scopes.reduceMotion || shared == null || animated == null || key == null) {
         return this
     }
-    var isVisible by remember(key, visibleOnly) { mutableStateOf(true) }
-    val base = if (visibleOnly) {
-        this.onVisibilityChanged(minFractionVisible = 0.001f) { visible ->
-            isVisible = visible
-        }
-    } else {
-        this
-    }
-    if (!isVisible) return base
+    // 保持 Modifier 树稳定，不再靠 onVisibilityChanged 拆装节点导致返回首帧丢失共享封面目标。
     return with(shared) {
         if (clipShape != null) {
-            base.sharedElement(
+            this@asterSharedElement.sharedElement(
                 sharedContentState = rememberSharedContentState(key = key),
                 animatedVisibilityScope = animated,
                 boundsTransform = AsterBoundsTransform,
                 clipInOverlayDuringTransition = OverlayClip(clipShape)
             )
         } else {
-            base.sharedElement(
+            this@asterSharedElement.sharedElement(
                 sharedContentState = rememberSharedContentState(key = key),
                 animatedVisibilityScope = animated,
                 boundsTransform = AsterBoundsTransform
@@ -129,31 +121,22 @@ fun Modifier.asterSharedBounds(
     if (!enabled || scopes.reduceMotion || shared == null || animated == null || key == null) {
         return this
     }
-    var isVisible by remember(key, visibleOnly) { mutableStateOf(true) }
-    val base = if (visibleOnly) {
-        this.onVisibilityChanged(minFractionVisible = 0.001f) { visible ->
-            isVisible = visible
-        }
-    } else {
-        this
-    }
-    if (!isVisible) return base
     return with(shared) {
         if (clipShape != null) {
-            base.sharedBounds(
+            this@asterSharedBounds.sharedBounds(
                 sharedContentState = rememberSharedContentState(key = key),
                 animatedVisibilityScope = animated,
-                enter = EnterTransition.None + fadeIn(AsterMotion.fastEffectsSpec),
-                exit = ExitTransition.None + fadeOut(AsterMotion.fastEffectsSpec),
+                enter = fadeIn(AsterMotion.fastEffectsSpec),
+                exit = fadeOut(AsterMotion.fastEffectsSpec),
                 boundsTransform = AsterBoundsTransform,
                 clipInOverlayDuringTransition = OverlayClip(clipShape)
             )
         } else {
-            base.sharedBounds(
+            this@asterSharedBounds.sharedBounds(
                 sharedContentState = rememberSharedContentState(key = key),
                 animatedVisibilityScope = animated,
-                enter = EnterTransition.None + fadeIn(AsterMotion.fastEffectsSpec),
-                exit = ExitTransition.None + fadeOut(AsterMotion.fastEffectsSpec),
+                enter = fadeIn(AsterMotion.fastEffectsSpec),
+                exit = fadeOut(AsterMotion.fastEffectsSpec),
                 boundsTransform = AsterBoundsTransform
             )
         }

@@ -282,18 +282,32 @@ interface AsterDao {
     }
 
     @Transaction
+    suspend fun removeBooksFromShelf(ids: List<String>, shelfId: String) {
+        ids.forEach { id ->
+            val book = getBookById(id) ?: return@forEach
+            val kept = book.shelfIdsCsv.split(',').map(String::trim).filter { it.isNotEmpty() && it != shelfId }
+            updateShelfMembership(book.id, kept.joinToString(","))
+        }
+    }
+
+    @Transaction
     suspend fun renamePublicTag(old: String, new: String) {
+        val oldTrim = old.trim()
+        val newTrim = new.trim()
+        if (oldTrim.isEmpty() || newTrim.isEmpty()) return
         getAllBooks().filter { !it.isVaultProtected && !it.isVaultEncrypted }.forEach { book ->
-            val tags = book.tagsCsv.split(',').map(String::trim).filter(String::isNotBlank)
-            if (old in tags) updateTags(book.id, tags.map { if (it == old) new else it }.distinct().joinToString(","))
+            val tags = book.tagsCsv.split(',', '，').map(String::trim).filter(String::isNotBlank)
+            if (oldTrim in tags) updateTags(book.id, tags.map { if (it == oldTrim) newTrim else it }.distinct().joinToString(","))
         }
     }
 
     @Transaction
     suspend fun removePublicTag(tag: String) {
+        val trimmed = tag.trim()
+        if (trimmed.isEmpty()) return
         getAllBooks().filter { !it.isVaultProtected && !it.isVaultEncrypted }.forEach { book ->
-            val tags = book.tagsCsv.split(',').map(String::trim).filter(String::isNotBlank)
-            if (tag in tags) updateTags(book.id, tags.filter { it != tag }.joinToString(","))
+            val tags = book.tagsCsv.split(',', '，').map(String::trim).filter(String::isNotBlank)
+            if (trimmed in tags) updateTags(book.id, tags.filter { it != trimmed }.joinToString(","))
         }
     }
 
@@ -504,28 +518,52 @@ interface AsterDao {
         chapters: List<ChapterEntity>, repositories: List<RepositoryEntity>, pages: List<ComicPageEntity>) {
         val accepted = mutableSetOf<String>()
         val added = mutableSetOf<String>()
+        val skippedEncrypted = mutableSetOf<String>()
         books.forEach { incoming ->
             val current = getBookById(incoming.id)
             if (current == null) {
                 insertBook(incoming)
                 accepted.add(incoming.id)
                 added.add(incoming.id)
-            } else if (incoming.lastReadTimestamp > current.lastReadTimestamp) {
-                val page = incoming.currentPage.coerceIn(1, current.totalPages)
-                updateBook(current.copy(currentPage = page,
-                    progressPercent = incoming.progressPercent, currentChapterTitle = incoming.currentChapterTitle,
-                    lastReadTimestamp = incoming.lastReadTimestamp, statusBadge = incoming.statusBadge))
-                accepted.add(incoming.id)
+            } else if (current.isVaultEncrypted) {
+                // 绝不向保险库占位壳回写明文元数据或阅读进度
+                skippedEncrypted.add(incoming.id)
+            } else {
+                val newerProgress = incoming.lastReadTimestamp > current.lastReadTimestamp
+                val mergedTags = (current.tagsCsv.split(',', '，') + incoming.tagsCsv.split(',', '，'))
+                    .map(String::trim).filter(String::isNotEmpty).distinct().joinToString(",")
+                val mergedShelves = (current.shelfIdsCsv.split(',') + incoming.shelfIdsCsv.split(','))
+                    .map(String::trim).filter(String::isNotEmpty).distinct().joinToString(",")
+                val restoredPage = if (current.totalPages > 0) incoming.currentPage.coerceIn(1, current.totalPages)
+                    else incoming.currentPage.coerceAtLeast(1)
+                val seriesMatches = current.series.isBlank() || current.series == incoming.series
+                val merged = current.copy(
+                    author = current.author.ifBlank { incoming.author },
+                    currentPage = if (newerProgress) restoredPage else current.currentPage,
+                    progressPercent = if (newerProgress) incoming.progressPercent else current.progressPercent,
+                    currentChapterTitle = if (newerProgress) incoming.currentChapterTitle else current.currentChapterTitle,
+                    lastReadTimestamp = if (newerProgress) incoming.lastReadTimestamp else current.lastReadTimestamp,
+                    statusBadge = if (newerProgress) incoming.statusBadge else current.statusBadge,
+                    isFavorite = current.isFavorite || incoming.isFavorite,
+                    tagsCsv = mergedTags,
+                    shelfIdsCsv = mergedShelves,
+                    series = current.series.ifBlank { incoming.series },
+                    seriesOrder = if (current.seriesOrder != 0) current.seriesOrder else if (seriesMatches) incoming.seriesOrder else 0,
+                    synopsis = current.synopsis.ifBlank { incoming.synopsis }
+                )
+                if (merged != current) updateBook(merged)
+                if (newerProgress) accepted.add(incoming.id)
             }
         }
         val existingShelves = getAllShelves().map { it.id }.toSet()
         insertShelves(shelves.filter { it.id !in existingShelves })
         val noteKeys = getAllAnnotations().map { it.copy(id = 0) }.toMutableSet()
-        val newNotes = annotations.map { it.copy(id = 0) }.filter { noteKeys.add(it) }
+        val newNotes = annotations.filter { it.bookId !in skippedEncrypted }.map { it.copy(id = 0) }.filter { noteKeys.add(it) }
         if (newNotes.isNotEmpty()) insertAnnotations(newNotes)
-        states.filter { it.bookId in accepted }.forEach { state ->
+        states.filter { it.bookId in accepted && it.bookId !in skippedEncrypted }.forEach { state ->
             val total = getBookById(state.bookId)?.totalPages ?: error("恢复作品不存在")
-            saveReaderState(state.copy(page = state.page.coerceIn(1, total)))
+            val clampedPage = if (total > 0) state.page.coerceIn(1, total) else state.page.coerceAtLeast(1)
+            saveReaderState(state.copy(page = clampedPage))
         }
         insertChapters(chapters.filter { it.bookId in added })
         insertComicPages(pages.filter { it.bookId in added })

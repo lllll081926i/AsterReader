@@ -17,7 +17,14 @@ import com.example.ui.components.AsterPairedActions
 @Composable
 fun EncryptedBackupForm(export: Boolean, state: AsterUiState, model: AsterViewModel, onBack: () -> Unit) {
     var password by remember { mutableStateOf("") }
-    var repeated by remember { mutableStateOf("" ) }
+    var repeated by remember { mutableStateOf("") }
+    DisposableEffect(Unit) {
+        onDispose {
+            password = ""
+            repeated = ""
+            model.clearEncryptedBackupTarget()
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(AsterLayout.GroupSpacing)) {
         Text(if (export) "不包含漫画文件与口令。口令丢失后无法恢复。"
             else "输入导出时的口令，文件名与漫画需自行保存。",

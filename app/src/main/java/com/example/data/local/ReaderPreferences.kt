@@ -116,6 +116,10 @@ class ReaderPreferences(context: Context) {
             smartSpreadStitch = preferences.getBoolean("coverSingle", true),
             fitModeLabel = preferences.getString("fitMode", "适合屏幕").takeIf { it in setOf("适合屏幕", "原始比例") } ?: "适合屏幕",
             readerBrightness = preferences.getFloat("brightness", 0.95f).coerceIn(0.2f, 1f),
+            readerShowStatusBar = preferences.getBoolean("readerShowStatusBar", false),
+            readerPageGapDp = preferences.getInt("readerPageGapDp", 0).coerceIn(0, 24),
+            readerBgMode = preferences.getInt("readerBgMode", 0).coerceIn(0, 2),
+            readerKeepScreenOn = preferences.getBoolean("readerKeepScreenOn", false),
             preloadBefore = preferences.getInt("preloadBefore", 3).coerceIn(0, 16),
             preloadAfter = preferences.getInt("preloadAfter", 6).coerceIn(0, 16),
             recentSearches = preferences.getString("recentSearches", "")
@@ -144,6 +148,10 @@ class ReaderPreferences(context: Context) {
             .putBoolean("coverSingle", state.smartSpreadStitch)
             .putString("fitMode", state.fitModeLabel)
             .putFloat("brightness", state.readerBrightness)
+            .putBoolean("readerShowStatusBar", state.readerShowStatusBar)
+            .putInt("readerPageGapDp", state.readerPageGapDp.coerceIn(0, 24))
+            .putInt("readerBgMode", state.readerBgMode.coerceIn(0, 2))
+            .putBoolean("readerKeepScreenOn", state.readerKeepScreenOn)
             .putInt("preloadBefore", state.preloadBefore.coerceIn(0, 16))
             .putInt("preloadAfter", state.preloadAfter.coerceIn(0, 16))
             .putString("recentSearches", state.recentSearches.joinToString("\n"))

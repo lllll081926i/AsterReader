@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -110,11 +111,15 @@ fun SeriesScreen(
         }
 
         LazyColumn(
-            modifier = Modifier.navigationBarsPadding(),
+            modifier = Modifier
+                .widthIn(max = com.asterreader.core.designsystem.AsterLayout.SettingsContentMaxWidth)
+                .fillMaxWidth()
+                .align(Alignment.CenterHorizontally)
+                .navigationBarsPadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(series, key = { it.first }) { (name, volumes) ->
+            items(series, key = { it.first }, contentType = { "series_group" }) { (name, volumes) ->
                 val isOpen = expanded == name
                 val readVolume = volumes.filter { it.lastReadTimestamp > 0 }.maxByOrNull { it.lastReadTimestamp }
                 Surface(
@@ -188,7 +193,7 @@ fun SeriesScreen(
                                     VolumeRow(
                                         book = book,
                                         onOpen = {
-                                            viewModel.pushSubScreen(SubScreen.PublicationDetail(book.id))
+                                            viewModel.openBookDetail(book.id)
                                         },
                                         onRead = {
                                             viewModel.openBookReader(
@@ -260,14 +265,15 @@ private fun VolumeRow(book: BookEntity, onOpen: () -> Unit, onRead: () -> Unit) 
                 )
             }
         }
-        Text(
-            text = if (book.progressPercent >= 100) "已读完" else "${book.progressPercent}%",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .padding(start = 10.dp)
-                .clickable(onClick = onRead)
-                .heightIn(min = com.asterreader.core.designsystem.AsterLayout.TouchTarget)
-        )
+        androidx.compose.material3.TextButton(
+            onClick = onRead,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (book.progressPercent >= 100) "已读完" else "${book.progressPercent}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
     }
 }

@@ -126,14 +126,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-            val fileVaultPage = (uiState.activeSubScreen as? SubScreen.SettingsSection)?.section?.let {
-                it.startsWith("file") || it == "webdav"
-            } == true
-            LaunchedEffect(uiState.flagSecureEnabled, uiState.hideRecentsPreview, uiState.isAppLockedNow, uiState.fileVaultOpen, fileVaultPage) {
-                if (uiState.flagSecureEnabled || uiState.hideRecentsPreview || uiState.isAppLockedNow || uiState.fileVaultOpen || fileVaultPage)
+            val sensitiveScreen = uiState.showQuickAuthSheet ||
+                uiState.activeSubScreen is SubScreen.HiddenBooks ||
+                (uiState.activeSubScreen as? SubScreen.SecuritySection)?.section == "pin" ||
+                (uiState.activeSubScreen as? SubScreen.SettingsSection)?.section?.let {
+                    it.startsWith("file") || it == "webdav" || it == "encryptedExport" || it == "encryptedRestore"
+                } == true
+            LaunchedEffect(uiState.flagSecureEnabled, uiState.hideRecentsPreview, uiState.isAppLockedNow, uiState.fileVaultOpen, sensitiveScreen) {
+                if (uiState.flagSecureEnabled || uiState.hideRecentsPreview || uiState.isAppLockedNow || uiState.fileVaultOpen || sensitiveScreen)
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(!uiState.hideRecentsPreview && !uiState.fileVaultOpen && !fileVaultPage)
+                if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(!uiState.hideRecentsPreview && !uiState.fileVaultOpen && !sensitiveScreen)
             }
 
             val darkTheme = when (uiState.themeMode) {
@@ -141,13 +144,17 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
             }
-            SideEffect { com.example.ui.theme.applySystemBarAppearance(window, darkTheme) }
+            LaunchedEffect(window, darkTheme) {
+                com.example.ui.theme.applySystemBarAppearance(window, darkTheme)
+            }
 
+            val systemReduceMotion = com.asterreader.core.designsystem.rememberSystemReduceMotion()
+            val effectiveReduceMotion = uiState.reduceMotion || systemReduceMotion
             AsterReaderTheme(
-                darkTheme = darkTheme
+                darkTheme = darkTheme,
+                reduceMotion = effectiveReduceMotion
             ) {
-                val systemReduceMotion = com.asterreader.core.designsystem.rememberSystemReduceMotion()
-                CompositionLocalProvider(LocalAsterReduceMotion provides (uiState.reduceMotion || systemReduceMotion)) {
+                CompositionLocalProvider(LocalAsterReduceMotion provides effectiveReduceMotion) {
                     AsterReaderAppRoot(viewModel = viewModel, uiState = uiState)
                 }
             }
@@ -216,7 +223,7 @@ class MainActivity : ComponentActivity() {
 
 }
 
-private enum class RootGateState { LOADING, FAILED, LOCKED, QUICK_AUTH, READY }
+private enum class RootGateState { LOADING, FAILED, LOCKED, READY }
 
 @Composable
 fun AsterReaderAppRoot(
@@ -241,10 +248,15 @@ fun AsterReaderAppRoot(
         viewModel.receiveEncryptedBackupTarget(it, false)
     }
     LaunchedEffect(uiState.requestEncryptedBackupPicker) {
-        when (uiState.requestEncryptedBackupPicker) {
-            true -> encryptedExportPicker.launch("aster-library.asterbackup")
-            false -> encryptedRestorePicker.launch(arrayOf("*/*"))
-            null -> Unit
+        try {
+            when (uiState.requestEncryptedBackupPicker) {
+                true -> encryptedExportPicker.launch("aster-library.asterbackup")
+                false -> encryptedRestorePicker.launch(arrayOf("*/*"))
+                null -> Unit
+            }
+        } catch (_: Exception) {
+            viewModel.receiveEncryptedBackupTarget(null, uiState.requestEncryptedBackupPicker == true)
+            viewModel.showSnackbar("无法打开系统文件选择器")
         }
     }
 
@@ -302,7 +314,6 @@ fun AsterReaderAppRoot(
         !uiState.settingsLoaded || (!uiState.isAppLockedNow && !mainContentReady && !libraryLoadFailed) -> RootGateState.LOADING
         uiState.settingsLoaded && !uiState.isAppLockedNow && libraryLoadFailed -> RootGateState.FAILED
         uiState.isAppLockedNow -> RootGateState.LOCKED
-        uiState.showQuickAuthSheet -> RootGateState.QUICK_AUTH
         else -> RootGateState.READY
     }
 
@@ -370,12 +381,6 @@ fun AsterReaderAppRoot(
                     else -> Box(modifier = Modifier.fillMaxSize())
                 }
             }
-            if (uiState.settingsLoaded && state == RootGateState.QUICK_AUTH) {
-                SystemSecurityAuthPromptSheet(
-                    viewModel = viewModel,
-                    onDismiss = viewModel::dismissQuickAuthSheet
-                )
-            }
         } else {
             com.example.ui.components.AppUpdatePrompt(viewModel,
                 enabled = uiState.activeSubScreen !is SubScreen.Reader &&
@@ -420,34 +425,43 @@ fun AsterReaderAppRoot(
                 val dockReveal = remember { androidx.compose.animation.core.Animatable(1f) }
                 val dockAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
                 val dockExitReveal = remember { androidx.compose.animation.core.Animatable(0f) }
+                var dockExiting by remember { mutableStateOf(false) }
                 var wasDockVisible by remember { mutableStateOf(showAppleBottomDock) }
                 LaunchedEffect(showAppleBottomDock, reduceMotion) {
                     if (showAppleBottomDock && !wasDockVisible) {
+                        dockExiting = false
                         dockExitReveal.snapTo(0f)
                         if (reduceMotion) {
                             dockAlpha.snapTo(1f)
                             dockReveal.snapTo(1f)
                         } else {
-                            dockAlpha.snapTo(0f)
-                            dockReveal.snapTo(0f)
-                            kotlinx.coroutines.delay(25L)
+                            kotlinx.coroutines.delay(20L)
                             launch {
-                                dockAlpha.animateTo(1f, androidx.compose.animation.core.tween(150, easing = AsterMotion.EmphasizedDecelerateEasing))
+                                dockAlpha.animateTo(1f, AsterMotion.dockRevealAlphaSpec)
                             }
                             dockReveal.animateTo(1f, AsterMotion.islandPopSpringSpec)
                         }
                     } else if (!showAppleBottomDock && wasDockVisible) {
                         if (reduceMotion) {
+                            dockExiting = false
                             dockExitReveal.snapTo(0f)
+                            dockAlpha.snapTo(0f)
+                            dockReveal.snapTo(0f)
                         } else {
+                            // 预先归零进场值，避免返回首页首帧先闪现 alpha=1 再被抹掉的三连闪；
+                            // 仅在退场动画首尾切换一次布尔状态，不每帧重组 overlay。
+                            dockAlpha.snapTo(0f)
+                            dockReveal.snapTo(0f)
                             dockExitReveal.snapTo(1f)
-                            dockExitReveal.animateTo(
-                                targetValue = 0f,
-                                animationSpec = androidx.compose.animation.core.tween(
-                                    durationMillis = 120,
-                                    easing = AsterMotion.EmphasizedAccelerateEasing
+                            dockExiting = true
+                            try {
+                                dockExitReveal.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = AsterMotion.dockYieldSpec
                                 )
-                            )
+                            } finally {
+                                dockExiting = false
+                            }
                         }
                     } else if (showAppleBottomDock) {
                         dockAlpha.snapTo(1f)
@@ -696,7 +710,7 @@ fun AsterReaderAppRoot(
 
                 }, overlay = {
                     Box(Modifier.fillMaxSize()) {
-                        if (!showAppleBottomDock && !useNavigationRail && dockExitReveal.value > 0.01f) {
+                        if (!showAppleBottomDock && !useNavigationRail && dockExiting) {
                             val density = androidx.compose.ui.platform.LocalDensity.current
                             val yieldPx = remember(density) { with(density) { 20.dp.toPx() } }
                             Box(
@@ -722,6 +736,13 @@ fun AsterReaderAppRoot(
                         )
                     }
                 })
+            }
+            // 快捷身份验证叠在主界面前景，不再卸载底层内容导致滚动位置/状态丢失或闪屏。
+            if (uiState.settingsLoaded && uiState.showQuickAuthSheet) {
+                SystemSecurityAuthPromptSheet(
+                    viewModel = viewModel,
+                    onDismiss = viewModel::dismissQuickAuthSheet
+                )
             }
         }
     }

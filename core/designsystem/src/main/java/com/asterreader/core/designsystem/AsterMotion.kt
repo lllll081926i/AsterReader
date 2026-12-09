@@ -32,6 +32,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
+import androidx.compose.ui.node.ObserverModifierNode
+import androidx.compose.ui.node.observeReads
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -127,6 +130,8 @@ object AsterMotion {
 
     // Effects Specs
     val fastEffectsSpec = tween<Float>(durationMillis = 160, easing = EmphasizedDecelerateEasing)
+    val dockRevealAlphaSpec = tween<Float>(durationMillis = 150, easing = EmphasizedDecelerateEasing)
+    val dockYieldSpec = tween<Float>(durationMillis = 120, easing = EmphasizedAccelerateEasing)
     val defaultEffectsSpec = tween<Float>(durationMillis = 240, easing = EmphasizedDecelerateEasing)
     val slowEffectsSpec = tween<Float>(durationMillis = 320, easing = EmphasizedDecelerateEasing)
     val errorShakeSpec = tween<Float>(durationMillis = 45, easing = LinearEasing)
@@ -149,8 +154,19 @@ object AsterMotion {
         stiffness = 500f
     )
 
+    /** 全量 snap() 的 MotionScheme，开启应用内「减弱动效」时同步静默所有 Material 3 组件内置弹簧。 */
+    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+    fun reduceMotionScheme(): MotionScheme = object : MotionScheme {
+        override fun <T> defaultSpatialSpec(): FiniteAnimationSpec<T> = snap()
+        override fun <T> fastSpatialSpec(): FiniteAnimationSpec<T> = snap()
+        override fun <T> slowSpatialSpec(): FiniteAnimationSpec<T> = snap()
+        override fun <T> defaultEffectsSpec(): FiniteAnimationSpec<T> = snap()
+        override fun <T> fastEffectsSpec(): FiniteAnimationSpec<T> = snap()
+        override fun <T> slowEffectsSpec(): FiniteAnimationSpec<T> = snap()
+    }
+
     /**
-     * 主导航 Tab 切换：由底部滑动胶囊提示方向，页面内容原地干净交叉淡变，告别左右横向滑动眩晕感。
+     * 主导航 Tab 切换：新页居上干净淡入 + 微聚焦，旧页保持不透明承托消除双透明叠底发灰。
      */
     fun tabTransition(
         reduceMotion: Boolean,
@@ -159,24 +175,25 @@ object AsterMotion {
         EnterTransition.None togetherWith ExitTransition.None
     } else {
         val enter = fadeIn(
-            animationSpec = tween(durationMillis = 190, delayMillis = 30, easing = EmphasizedDecelerateEasing)
+            animationSpec = tween(durationMillis = 180, easing = EmphasizedDecelerateEasing)
         ) + scaleIn(
-            animationSpec = tween(durationMillis = 200, delayMillis = 30, easing = EmphasizedDecelerateEasing),
+            animationSpec = tween(durationMillis = 190, easing = EmphasizedDecelerateEasing),
             initialScale = 0.992f
         )
         val exit = fadeOut(
-            animationSpec = tween(durationMillis = 110, easing = EmphasizedAccelerateEasing)
+            animationSpec = tween(durationMillis = 180, easing = LinearEasing),
+            targetAlpha = 0.99f
         )
         ContentTransform(
             targetContentEnter = enter,
             initialContentExit = exit,
-            targetContentZIndex = if (direction >= 0) 0.5f else -0.5f
+            targetContentZIndex = if (direction >= 0) 1f else 0.9f
         )
     }
 
     /**
      * 带共享封面元素的页面转场（如书库/搜索/书架/系列 <-> 作品详情）：
-     * 严禁与整页缩放/侧向轻滑冲突；背景仅做干净的 Z 轴层级淡入淡出，由共享封面承担空间飞跃。
+     * 严禁与整页缩放/侧向轻滑冲突；底页不透明承接、顶页干净淡变，由共享封面承担空间飞跃。
      */
     fun sharedDetailTransition(
         reduceMotion: Boolean = false,
@@ -187,13 +204,13 @@ object AsterMotion {
         }
         return if (forward) {
             ContentTransform(
-                targetContentEnter = fadeIn(tween(durationMillis = 210, easing = EmphasizedDecelerateEasing)),
-                initialContentExit = fadeOut(tween(durationMillis = 130, easing = EmphasizedAccelerateEasing)),
+                targetContentEnter = fadeIn(tween(durationMillis = 200, easing = EmphasizedDecelerateEasing)),
+                initialContentExit = fadeOut(tween(durationMillis = 200, easing = LinearEasing), targetAlpha = 0.98f),
                 targetContentZIndex = 1f
             )
         } else {
             ContentTransform(
-                targetContentEnter = fadeIn(tween(durationMillis = 190, easing = EmphasizedDecelerateEasing)),
+                targetContentEnter = fadeIn(tween(durationMillis = 170, easing = EmphasizedDecelerateEasing), initialAlpha = 0.94f),
                 initialContentExit = fadeOut(tween(durationMillis = 160, easing = EmphasizedAccelerateEasing)),
                 targetContentZIndex = -1f
             )
@@ -201,9 +218,9 @@ object AsterMotion {
     }
 
     /**
-     * 纵深页面转场（MD3 Z-Axis Depth Reveal，无横向“轻滑入”）：
-     * - 前进：新页居于上层柔和放大浮现，旧页在底层稳妥淡暗退出；
-     * - 返回：明确设置 targetContentZIndex = -1f，让正在关闭的顶页留在最上层向后收敛淡出，底页在原地稳稳露出来。
+     * 纵深页面转场（MD3 Z-Axis Depth Reveal）：
+     * - 前进：新页居于上层柔和放大浮现，旧页保持不透明托底直至覆盖完成；
+     * - 返回：targetContentZIndex = -1f，顶页向后微缩淡出，底页高不透明度平稳承接，杜绝叠底发灰。
      */
     fun pageTransition(
         reduceMotion: Boolean = false,
@@ -216,11 +233,12 @@ object AsterMotion {
             val enter = fadeIn(
                 animationSpec = tween(durationMillis = 190, easing = EmphasizedDecelerateEasing)
             ) + scaleIn(
-                animationSpec = tween(durationMillis = 240, easing = EmphasizedDecelerateEasing),
-                initialScale = 0.955f
+                animationSpec = tween(durationMillis = 230, easing = EmphasizedDecelerateEasing),
+                initialScale = 0.96f
             )
             val exit = fadeOut(
-                animationSpec = tween(durationMillis = 140, easing = EmphasizedAccelerateEasing)
+                animationSpec = tween(durationMillis = 220, easing = EmphasizedAccelerateEasing),
+                targetAlpha = 0.92f
             )
             ContentTransform(
                 targetContentEnter = enter,
@@ -229,7 +247,8 @@ object AsterMotion {
             )
         } else {
             val enter = fadeIn(
-                animationSpec = tween(durationMillis = 180, delayMillis = 20, easing = EmphasizedDecelerateEasing)
+                animationSpec = tween(durationMillis = 170, easing = EmphasizedDecelerateEasing),
+                initialAlpha = 0.92f
             )
             val exit = scaleOut(
                 animationSpec = tween(durationMillis = 190, easing = EmphasizedAccelerateEasing),
@@ -248,28 +267,36 @@ object AsterMotion {
     /**
      * Navigation 3 预测性返回转场：
      * 强制 targetContentZIndex = -1f 确保退出页始终位于顶层，
-     * 随手势进度 1:1 等比微缩与跟手位移，底页在下方平稳复现而不反盖或反向飞移。
+     * 前段保持高不透明度避免 40% 进度重影发糊，末段快速收敛淡出。
      */
     fun predictivePopTransition(
         reduceMotion: Boolean = false,
-        fromLeftEdge: Boolean = true
+        fromLeftEdge: Boolean = true,
+        sharedDetail: Boolean = false
     ): ContentTransform {
         if (reduceMotion) {
             return EnterTransition.None togetherWith ExitTransition.None
         }
+        if (sharedDetail) {
+            return ContentTransform(
+                targetContentEnter = fadeIn(tween(durationMillis = 240, easing = LinearEasing), initialAlpha = 0.92f),
+                initialContentExit = fadeOut(tween(durationMillis = 240, easing = EmphasizedAccelerateEasing), targetAlpha = 0.0f),
+                targetContentZIndex = -1f
+            )
+        }
         val swipeDir = if (fromLeftEdge) 1 else -1
         val enter = fadeIn(
             animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-            initialAlpha = 0.80f
+            initialAlpha = 0.88f
         )
         val exit = slideOutHorizontally(
             animationSpec = tween(durationMillis = 260, easing = LinearEasing),
             targetOffsetX = { (it * 0.05f * swipeDir).toInt() }
         ) + scaleOut(
             animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-            targetScale = 0.90f
+            targetScale = 1f - BackScaleReduction
         ) + fadeOut(
-            animationSpec = tween(durationMillis = 260, easing = LinearEasing),
+            animationSpec = tween(durationMillis = 260, easing = CubicBezierEasing(0.6f, 0.0f, 1.0f, 1.0f)),
             targetAlpha = 0.0f
         )
 
@@ -280,12 +307,12 @@ object AsterMotion {
         )
     }
 
-    /** 进入阅读器：详情稳妥退出，阅读沉浸画布在上层柔和接管。 */
+    /** 进入阅读器：详情稳妥托底，阅读沉浸画布在上层柔和接管。 */
     fun readerEnterTransition(reduceMotion: Boolean = false): ContentTransform {
         if (reduceMotion) return EnterTransition.None togetherWith ExitTransition.None
         val enter = fadeIn(tween(durationMillis = 190, easing = EmphasizedDecelerateEasing)) +
-            scaleIn(tween(durationMillis = 240, easing = EmphasizedDecelerateEasing), initialScale = 0.965f)
-        val exit = fadeOut(tween(durationMillis = 130, easing = EmphasizedAccelerateEasing))
+            scaleIn(tween(durationMillis = 230, easing = EmphasizedDecelerateEasing), initialScale = 0.965f)
+        val exit = fadeOut(tween(durationMillis = 220, easing = EmphasizedAccelerateEasing), targetAlpha = 0.94f)
         return ContentTransform(
             targetContentEnter = enter,
             initialContentExit = exit,
@@ -293,10 +320,10 @@ object AsterMotion {
         )
     }
 
-    /** 退出阅读器：阅读画布留在顶层温柔微收消散，底层详情/书库稳定显现。 */
+    /** 退出阅读器：阅读画布留在顶层温柔微收消散，底层详情/书库稳定不透明显现。 */
     fun readerExitTransition(reduceMotion: Boolean = false): ContentTransform {
         if (reduceMotion) return EnterTransition.None togetherWith ExitTransition.None
-        val enter = fadeIn(tween(durationMillis = 180, easing = EmphasizedDecelerateEasing))
+        val enter = fadeIn(tween(durationMillis = 160, easing = EmphasizedDecelerateEasing), initialAlpha = 0.94f)
         val exit = scaleOut(tween(durationMillis = 180, easing = EmphasizedAccelerateEasing), targetScale = 0.955f) +
             fadeOut(tween(durationMillis = 160, easing = EmphasizedAccelerateEasing))
         return ContentTransform(
@@ -306,14 +333,17 @@ object AsterMotion {
         )
     }
 
-    /** 应用锁解锁转场：锁屏柔和缩小淡出，主界面稳健淡入。 */
+    /** 应用锁解锁转场：锁屏居顶缩小淡出，主界面在底层直接稳健承接不闪白。 */
     fun authUnlockTransition(reduceMotion: Boolean = false): ContentTransform {
         if (reduceMotion) return EnterTransition.None togetherWith ExitTransition.None
-        val enter = fadeIn(tween(durationMillis = 240, delayMillis = 40, easing = EmphasizedDecelerateEasing)) +
-            scaleIn(tween(durationMillis = 260, easing = EmphasizedDecelerateEasing), initialScale = 0.975f)
-        val exit = fadeOut(tween(durationMillis = 160, easing = EmphasizedAccelerateEasing)) +
-            scaleOut(tween(durationMillis = 180, easing = EmphasizedAccelerateEasing), targetScale = 0.95f)
-        return enter togetherWith exit
+        val enter = fadeIn(tween(durationMillis = 200, easing = EmphasizedDecelerateEasing), initialAlpha = 0.92f)
+        val exit = fadeOut(tween(durationMillis = 170, easing = EmphasizedAccelerateEasing)) +
+            scaleOut(tween(durationMillis = 190, easing = EmphasizedAccelerateEasing), targetScale = 0.95f)
+        return ContentTransform(
+            targetContentEnter = enter,
+            initialContentExit = exit,
+            targetContentZIndex = -1f
+        )
     }
 
     /** 底部/模态抽屉转场。 */
@@ -322,14 +352,15 @@ object AsterMotion {
             return EnterTransition.None togetherWith ExitTransition.None
         }
         val enter = slideInVertically(
-            animationSpec = tween(durationMillis = 280, easing = EmphasizedDecelerateEasing),
+            animationSpec = tween(durationMillis = 260, easing = EmphasizedDecelerateEasing),
             initialOffsetY = { (it * 0.15f).toInt() }
-        ) + fadeIn(animationSpec = tween(durationMillis = 210)) + scaleIn(initialScale = 0.97f)
+        ) + fadeIn(animationSpec = tween(durationMillis = 200, easing = EmphasizedDecelerateEasing)) +
+            scaleIn(animationSpec = tween(durationMillis = 260, easing = EmphasizedDecelerateEasing), initialScale = 0.97f)
 
         val exit = slideOutVertically(
-            animationSpec = tween(durationMillis = 210, easing = EmphasizedAccelerateEasing),
+            animationSpec = tween(durationMillis = 200, easing = EmphasizedAccelerateEasing),
             targetOffsetY = { (it * 0.15f).toInt() }
-        ) + fadeOut(animationSpec = tween(durationMillis = 170))
+        ) + fadeOut(animationSpec = tween(durationMillis = 160, easing = EmphasizedAccelerateEasing))
 
         return enter togetherWith exit
     }
@@ -354,14 +385,16 @@ private data class PressScaleElement(
 
 /**
  * 基于 Modifier.Node 的零重组按压弹性节点：
- * 在 Initial 阶段监听按下/抬起/被滑动消费事件，Draw 阶段直接缩放，无 Modifier.composed 开销。
+ * 在 Initial 阶段记录按压，在 Final 阶段实时检查滚动消费/超 touchSlop/移出边界并立即释放，
+ * 避免列表滑动时卡片卡在缩小态；detach/reattach 自动复位。
  */
 private class PressScaleNode(
     private var enabled: Boolean,
     private var targetScale: Float
-) : Modifier.Node(), PointerInputModifierNode, DrawModifierNode, CompositionLocalConsumerModifierNode {
+) : Modifier.Node(), PointerInputModifierNode, LayoutModifierNode, CompositionLocalConsumerModifierNode {
     private val scaleAnim = Animatable(1f)
     private var isPressed = false
+    private var downPosition: Offset = Offset.Unspecified
     private var animJob: Job? = null
 
     fun updateConfig(enabled: Boolean, targetScale: Float) {
@@ -372,16 +405,24 @@ private class PressScaleNode(
         }
     }
 
+    override fun onAttach() {
+        super.onAttach()
+        if (!isPressed && scaleAnim.value != 1f) {
+            coroutineScope.launch { scaleAnim.snapTo(1f) }
+        }
+    }
+
     private fun setPressed(pressed: Boolean) {
         if (isPressed == pressed) return
         isPressed = pressed
+        if (!pressed) downPosition = Offset.Unspecified
         val reduceMotion = currentValueOf(LocalAsterReduceMotion)
         val destination = if (pressed && enabled && !reduceMotion) targetScale else 1f
         animJob?.cancel()
         if (!isAttached) return
         animJob = coroutineScope.launch {
             if (reduceMotion) {
-                scaleAnim.snapTo(destination)
+                scaleAnim.snapTo(1f)
             } else {
                 scaleAnim.animateTo(destination, AsterMotion.pressSpringSpec)
             }
@@ -393,16 +434,33 @@ private class PressScaleNode(
         pass: PointerEventPass,
         bounds: IntSize
     ) {
-        if (pass != PointerEventPass.Initial) return
         if (!enabled) {
             if (isPressed) setPressed(false)
             return
         }
+        if (pass == PointerEventPass.Initial) {
+            if (pointerEvent.type == PointerEventType.Press) {
+                downPosition = pointerEvent.changes.firstOrNull()?.position ?: Offset.Unspecified
+                setPressed(true)
+            }
+            return
+        }
+        if (pass != PointerEventPass.Final) return
         when (pointerEvent.type) {
-            PointerEventType.Press -> setPressed(true)
             PointerEventType.Move -> {
-                if (isPressed && (pointerEvent.changes.any { it.isConsumed } || pointerEvent.changes.none { it.pressed })) {
-                    setPressed(false)
+                if (isPressed) {
+                    val primary = pointerEvent.changes.firstOrNull()
+                    val consumed = pointerEvent.changes.any { it.isConsumed }
+                    val lifted = pointerEvent.changes.none { it.pressed }
+                    val movedTooFar = primary != null && downPosition != Offset.Unspecified &&
+                        (primary.position - downPosition).getDistance() > 24f
+                    val outOfBounds = primary != null && (
+                        primary.position.x < 0f || primary.position.y < 0f ||
+                            primary.position.x > bounds.width || primary.position.y > bounds.height
+                        )
+                    if (consumed || lifted || movedTooFar || outOfBounds) {
+                        setPressed(false)
+                    }
                 }
             }
             PointerEventType.Release, PointerEventType.Exit -> setPressed(false)
@@ -415,17 +473,28 @@ private class PressScaleNode(
 
     override fun onDetach() {
         animJob?.cancel()
+        animJob = null
         isPressed = false
+        downPosition = Offset.Unspecified
         super.onDetach()
     }
 
-    override fun ContentDrawScope.draw() {
-        val currentScale = scaleAnim.value
-        if (currentScale == 1f) {
-            drawContent()
-        } else {
-            scale(scaleX = currentScale, scaleY = currentScale) {
-                this@draw.drawContent()
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            val currentScale = scaleAnim.value
+            val reduceMotion = currentValueOf(LocalAsterReduceMotion)
+            if (currentScale == 1f && (!isPressed || !reduceMotion)) {
+                placeable.place(0, 0)
+            } else {
+                placeable.placeWithLayer(0, 0) {
+                    scaleX = currentScale
+                    scaleY = currentScale
+                    if (reduceMotion && isPressed) alpha = 0.86f
+                }
             }
         }
     }
@@ -536,7 +605,8 @@ private class ContentRevealNode(
     private var contentKey: Any?,
     private var ready: Boolean
 ) : Modifier.Node(), LayoutModifierNode, CompositionLocalConsumerModifierNode {
-    private val progress = Animatable(1f)
+    // 同步初始化避免 ready == false 时第 1 帧闪现完整内容
+    private val progress = Animatable(if (ready) 1f else 0f)
     private var initialized = false
     private var lastKey: Any? = contentKey
     private var lastReady: Boolean = ready
@@ -549,8 +619,8 @@ private class ContentRevealNode(
             lastKey = contentKey
             lastReady = ready
             val reduceMotion = currentValueOf(LocalAsterReduceMotion)
-            if (!ready && !reduceMotion) {
-                coroutineScope.launch { progress.snapTo(0f) }
+            if (reduceMotion && progress.value != 1f) {
+                coroutineScope.launch { progress.snapTo(1f) }
             }
         }
     }
@@ -635,23 +705,29 @@ private data class AsterShimmerElement(
 private class AsterShimmerNode(
     private var baseColor: Color,
     private var enabled: Boolean
-) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode, ObserverModifierNode {
     private val phase = Animatable(0f)
     private var shimmerJob: Job? = null
 
     override fun onAttach() {
         super.onAttach()
-        syncAnimation()
+        observeMotionAndSync()
+    }
+
+    override fun onObservedReadsChanged() {
+        observeMotionAndSync()
     }
 
     fun updateState(newColor: Color, newEnabled: Boolean) {
         baseColor = newColor
         enabled = newEnabled
-        syncAnimation()
+        observeMotionAndSync()
     }
 
-    private fun syncAnimation() {
-        val active = isAttached && enabled && !currentValueOf(LocalAsterReduceMotion)
+    private fun observeMotionAndSync() {
+        var reduceMotion = false
+        observeReads { reduceMotion = currentValueOf(LocalAsterReduceMotion) }
+        val active = isAttached && enabled && !reduceMotion
         if (!active) {
             shimmerJob?.cancel()
             shimmerJob = null

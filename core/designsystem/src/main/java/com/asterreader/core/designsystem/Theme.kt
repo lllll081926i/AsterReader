@@ -98,19 +98,22 @@ object AsterThemeTokens {
 @Composable
 fun AsterReaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    reduceMotion: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    val colorScheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            runCatching { if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context) }
-                .getOrElse { if (darkTheme) AsterDarkColorScheme else AsterLightColorScheme }
+    val colorScheme = androidx.compose.runtime.remember(context, darkTheme) {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                runCatching { if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context) }
+                    .getOrElse { if (darkTheme) AsterDarkColorScheme else AsterLightColorScheme }
+            }
+            darkTheme -> AsterDarkColorScheme
+            else -> AsterLightColorScheme
         }
-        darkTheme -> AsterDarkColorScheme
-        else -> AsterLightColorScheme
     }
 
-    val extendedColors =
+    val extendedColors = androidx.compose.runtime.remember(colorScheme, darkTheme) {
         AsterExtendedColors(
             surfaceContainerLowest = colorScheme.surfaceContainerLowest,
             surfaceContainerLow = colorScheme.surfaceContainerLow,
@@ -125,11 +128,16 @@ fun AsterReaderTheme(
             vaultSecureTint = colorScheme.primary,
             isDark = darkTheme
         )
+    }
+
+    val motionScheme = androidx.compose.runtime.remember(reduceMotion) {
+        if (reduceMotion) AsterMotion.reduceMotionScheme() else MotionScheme.expressive()
+    }
 
     CompositionLocalProvider(LocalAsterColors provides extendedColors) {
         MaterialTheme(
             colorScheme = colorScheme,
-            motionScheme = MotionScheme.expressive(),
+            motionScheme = motionScheme,
             typography = AsterTypography,
             shapes = AsterShapes,
             content = content

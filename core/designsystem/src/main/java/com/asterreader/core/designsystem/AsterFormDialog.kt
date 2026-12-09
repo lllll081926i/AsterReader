@@ -30,31 +30,31 @@ fun AsterFormDialog(
         else progress.animateTo(1f, AsterMotion.fastEffectsSpec)
     }
     Dialog(onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        BoxWithConstraints(Modifier.fillMaxSize().padding(AsterLayout.PagePadding), contentAlignment = Alignment.Center) {
-            Surface(
-                Modifier
-                    .widthIn(max = AsterLayout.AuthPanelMaxWidth)
-                    .fillMaxWidth()
-                    .heightIn(max = maxHeight)
-                    .graphicsLayer {
-                        val p = progress.value.coerceIn(0f, 1f)
-                        alpha = p
-                        val s = 0.94f + 0.06f * p
-                        scaleX = s
-                        scaleY = s
-                    },
-                shape = MaterialTheme.shapes.extraLarge,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh
-            ) {
-                Column(Modifier.padding(AsterLayout.PagePadding), verticalArrangement = Arrangement.spacedBy(AsterLayout.GroupSpacing)) {
-                    ProvideTextStyle(MaterialTheme.typography.headlineSmall, content = title)
-                    Box(Modifier.weight(1f, fill = false)) { text() }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        dismissButton()
-                        Spacer(Modifier.width(AsterLayout.ControlSpacing))
-                        confirmButton()
-                    }
+        // 不使用 fillMaxSize() 吞掉外部区域，保留点击外部遮罩自动关闭 + imePadding 键盘避让。
+        Surface(
+            Modifier
+                .padding(AsterLayout.PagePadding)
+                .imePadding()
+                .widthIn(max = AsterLayout.AuthPanelMaxWidth)
+                .fillMaxWidth()
+                .graphicsLayer {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    alpha = p
+                    val s = 0.94f + 0.06f * p
+                    scaleX = s
+                    scaleY = s
+                },
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            Column(Modifier.padding(AsterLayout.PagePadding), verticalArrangement = Arrangement.spacedBy(AsterLayout.GroupSpacing)) {
+                ProvideTextStyle(MaterialTheme.typography.headlineSmall, content = title)
+                Box(Modifier.weight(1f, fill = false)) { text() }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    dismissButton()
+                    Spacer(Modifier.width(AsterLayout.ControlSpacing))
+                    confirmButton()
                 }
             }
         }

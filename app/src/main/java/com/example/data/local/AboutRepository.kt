@@ -14,13 +14,19 @@ data class OpenSourceState(val loading: Boolean = false, val entries: List<OpenS
 /** 读取构建产物中的许可元数据，不在页面中访问文件。 */
 class AboutRepository(context: Context) {
     private val assets = context.applicationContext.assets
-    suspend fun notices(): List<OpenSourceNotice> = withContext(Dispatchers.IO) {
+    @Volatile private var cached: List<OpenSourceNotice>? = null
+
+    suspend fun notices(): List<OpenSourceNotice> = cached ?: withContext(Dispatchers.IO) {
+        cached?.let { return@withContext it }
         val json = assets.open("open_source_notices.json").bufferedReader().use { it.readText() }
         val array = JSONArray(json)
         List(array.length()) { index ->
             val item = array.getJSONObject(index)
-            OpenSourceNotice(item.getString("id"), item.getString("name"), item.getString("version"),
-                item.getString("license"), item.getString("url"), item.getString("notice"))
-        }.also { require(it.isNotEmpty() && it.map(OpenSourceNotice::id).distinct().size == it.size) }
+            OpenSourceNotice(item.getString("id"), item.getString("name"), item.optString("version"),
+                item.optString("license"), item.optString("url"), item.optString("notice"))
+        }.also {
+            require(it.isNotEmpty() && it.map(OpenSourceNotice::id).distinct().size == it.size)
+            cached = it
+        }
     }
 }

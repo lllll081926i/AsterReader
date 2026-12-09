@@ -15,9 +15,13 @@
 -dontwarn androidx.room.paging.**
 -dontwarn androidx.sqlite.db.**
 
-# 归档解码库：commons-compress 的部分格式通过 ServiceLoader / 反射发现，
-# 且 7z / RAR / XZ 的类在运行时才按格式选中，保持完整以免被摇掉。
--keep class org.apache.commons.compress.** { *; }
+# 归档解码库：只保留实际用到的 zip / tar / sevenz / lzma / xz 类，裁剪其余 20+ 种未使用格式以缩小 DEX。
+-keep class org.apache.commons.compress.archivers.zip.** { *; }
+-keep class org.apache.commons.compress.archivers.tar.** { *; }
+-keep class org.apache.commons.compress.archivers.sevenz.** { *; }
+-keep class org.apache.commons.compress.compressors.lzma.** { *; }
+-keep class org.apache.commons.compress.compressors.xz.** { *; }
+-keep class org.apache.commons.compress.compressors.bzip2.** { *; }
 -keep class com.github.junrar.** { *; }
 -keep class org.tukaani.xz.** { *; }
 -dontwarn org.apache.commons.compress.**

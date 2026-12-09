@@ -25,7 +25,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -304,7 +307,14 @@ fun ShelvesScreen(
                                 isSelected = activeQuickFilter == tile.key,
                                 onClick = {
                                     if (tile.key == "BOOKMARKS") viewModel.openSearch(initialQuery = "", initialScope = "书签与笔记")
-                                    else activeQuickFilter = if (activeQuickFilter == tile.key) null else tile.key
+                                    else viewModel.pushSubScreen(
+                                        SubScreen.ShelfDetail(
+                                            shelfId = "quick_${tile.key}",
+                                            title = tile.title,
+                                            subtitle = tile.countText,
+                                            quickType = tile.key
+                                        )
+                                    )
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -320,7 +330,14 @@ fun ShelvesScreen(
                                 isSelected = activeQuickFilter == tile.key,
                                 onClick = {
                                     if (tile.key == "BOOKMARKS") viewModel.openSearch(initialQuery = "", initialScope = "书签与笔记")
-                                    else activeQuickFilter = if (activeQuickFilter == tile.key) null else tile.key
+                                    else viewModel.pushSubScreen(
+                                        SubScreen.ShelfDetail(
+                                            shelfId = "quick_${tile.key}",
+                                            title = tile.title,
+                                            subtitle = tile.countText,
+                                            quickType = tile.key
+                                        )
+                                    )
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -1157,7 +1174,7 @@ private fun ShelfShowcasePlankCard(
                                 }
                             }
                         } else {
-                            items(collageUrls) { url ->
+                            itemsIndexed(collageUrls, key = { idx, url -> "${shelf.id}:$idx:$url" }) { _, url ->
                                 AsterBookCover(
                                     coverUrl = url,
                                     title = shelf.name,
@@ -1206,8 +1223,21 @@ fun ShelfDetailScreen(
     BackHandler(enabled = !com.example.ui.components.LocalRootHandlesBack.current, onBack = onBack)
 
     val sharedScopes = rememberAsterSharedScopes()
-    val booksInShelf = remember(allBooks, shelfDetail) {
-        allBooks.filter { shelfDetail.shelfId in it.shelfIdsCsv.split(',').map(String::trim) }
+    val allShelves by viewModel.allShelves.collectAsStateWithLifecycle()
+    val liveShelf = remember(allShelves, shelfDetail.shelfId) {
+        allShelves.firstOrNull { it.id == shelfDetail.shelfId }
+    }
+    val resolvedTitle = liveShelf?.name ?: shelfDetail.title
+    var showAddBooksSheet by remember { mutableStateOf(false) }
+
+    val booksInShelf = remember(allBooks, shelfDetail, uiState.isVaultUnlocked) {
+        when (shelfDetail.quickType) {
+            "ALL" -> allBooks.filter { !it.isVaultProtected || uiState.isVaultUnlocked }
+            "FAV" -> allBooks.filter { it.isFavorite && (!it.isVaultProtected || uiState.isVaultUnlocked) }
+            "HISTORY" -> allBooks.filter { it.progressPercent > 0 && (!it.isVaultProtected || uiState.isVaultUnlocked) }
+                .sortedByDescending { it.lastReadTimestamp }
+            else -> allBooks.filter { shelfDetail.shelfId in it.shelfIdsCsv.split(',').map(String::trim) }
+        }
     }
 
     val gridColumns = when (uiState.libraryLayoutMode) {
@@ -1222,12 +1252,28 @@ fun ShelfDetailScreen(
             .background(MaterialTheme.colorScheme.surface)
             .statusBarsPadding()
     ) {
-        AsterSubScreenHeader("${shelfDetail.title} (${booksInShelf.size})", onBack,
+        AsterSubScreenHeader("$resolvedTitle (${booksInShelf.size})", onBack,
             trailing = {
-                IconButton(onClick = { viewModel.cycleLibraryLayoutMode() },
-                    modifier = Modifier.asterHeaderAction()) {
-                    Icon(Icons.Outlined.GridView, contentDescription = "切换视图",
-                        modifier = Modifier.size(com.asterreader.core.designsystem.AsterLayout.HeaderIconSize))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (shelfDetail.quickType == null) {
+                        IconButton(onClick = { showAddBooksSheet = true }, modifier = Modifier.asterHeaderAction()) {
+                            Icon(Icons.Filled.Add, contentDescription = "添加作品",
+                                modifier = Modifier.size(com.asterreader.core.designsystem.AsterLayout.HeaderIconSize))
+                        }
+                    }
+                    IconButton(onClick = { viewModel.cycleLibraryLayoutMode() },
+                        modifier = Modifier.asterHeaderAction()) {
+                        Icon(
+                            when (uiState.libraryLayoutMode) {
+                                LibraryLayoutMode.LIST -> Icons.AutoMirrored.Outlined.ViewList
+                                LibraryLayoutMode.GRID_3 -> Icons.Outlined.Apps
+                                LibraryLayoutMode.GALLERY -> Icons.Outlined.ViewAgenda
+                                else -> Icons.Outlined.GridView
+                            },
+                            contentDescription = "切换视图",
+                            modifier = Modifier.size(com.asterreader.core.designsystem.AsterLayout.HeaderIconSize)
+                        )
+                    }
                 }
             })
         if (booksInShelf.isEmpty()) {
@@ -1241,6 +1287,9 @@ fun ShelfDetailScreen(
                 ) {
                     TranquilDeskEmptyIllustration(modifier = Modifier.size(140.dp))
                     Text("还没有作品", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    if (shelfDetail.quickType == null) {
+                        androidx.compose.material3.FilledTonalButton(onClick = { showAddBooksSheet = true }) { Text("添加作品到书架") }
+                    }
                 }
             }
         } else {
@@ -1249,9 +1298,16 @@ fun ShelfDetailScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize().navigationBarsPadding()
             ) {
-                items(booksInShelf, key = { it.id }) { book ->
+                items(
+                    items = booksInShelf,
+                    key = { it.id },
+                    contentType = { book ->
+                        if (book.isVaultProtected && !uiState.isVaultUnlocked) "protected"
+                        else uiState.libraryLayoutMode.name
+                    }
+                ) { book ->
                     if (book.isVaultProtected && !uiState.isVaultUnlocked) {
                         SafeProtectedBookCard(
                             onClick = {
@@ -1260,7 +1316,7 @@ fun ShelfDetailScreen(
                                 }
                             }
                         )
-                    } else if (uiState.libraryLayoutMode == LibraryLayoutMode.LIST) {
+                    } else if (uiState.libraryLayoutMode == LibraryLayoutMode.LIST || uiState.libraryLayoutMode == LibraryLayoutMode.GALLERY) {
                         Surface(
                             onClick = { viewModel.openBookDetail(book.id) },
                             shape = MaterialTheme.shapes.large,
@@ -1392,6 +1448,67 @@ fun ShelfDetailScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showAddBooksSheet && shelfDetail.quickType == null) {
+        val visibleBooks = remember(allBooks, uiState.isVaultUnlocked) {
+            allBooks.filter { !it.isVaultProtected || uiState.isVaultUnlocked }
+        }
+        val memberIds = remember(booksInShelf) { booksInShelf.mapTo(HashSet()) { it.id } }
+        com.asterreader.core.designsystem.AsterModalBottomSheet(
+            onDismissRequest = { showAddBooksSheet = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("管理「$resolvedTitle」作品", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (visibleBooks.isEmpty()) {
+                    Text("书库还没有作品。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(visibleBooks, key = { it.id }, contentType = { "shelf_picker_book" }) { book ->
+                            val inShelf = book.id in memberIds
+                            Surface(
+                                onClick = {
+                                    if (inShelf) viewModel.removeBooksFromShelf(listOf(book.id), shelfDetail.shelfId)
+                                    else viewModel.addBooksToShelf(listOf(book.id), shelfDetail.shelfId)
+                                },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (inShelf) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = book.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = if (inShelf) "已加入" else "添加",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
             }
         }
     }

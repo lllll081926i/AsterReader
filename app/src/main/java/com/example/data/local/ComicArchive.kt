@@ -224,6 +224,9 @@ internal class EpubXmlBudget {
 private class ZipComicArchive(channel: java.nio.channels.SeekableByteChannel) : ComicArchive {
     constructor(file: File) : this(FileInputStream(file).channel)
 
+    // 仅底层是无状态 FileChannel 时才允许并行读流；自定义网络/分块通道必须由上层门锁串行化。
+    override val concurrentReads: Boolean = channel is java.nio.channels.FileChannel
+
     private val zip = try {
         org.apache.commons.compress.archivers.zip.ZipFile.builder()
             .setSeekableByteChannel(channel)
@@ -243,8 +246,12 @@ private class ZipComicArchive(channel: java.nio.channels.SeekableByteChannel) : 
 
     override fun openPage(number: Int): InputStream {
         val entry = entries.getOrNull(number - 1) ?: throw IOException("页面不存在：$number")
-        if (!zip.canReadEntryData(entry)) throw IOException("ZIP 图片已加密或使用了不支持的压缩方式")
-        return zip.getInputStream(entry) ?: throw IOException("无法读取 ZIP 图片")
+        // setIgnoreLocalFileHeader(true) 延迟执行 setDataOffset() 会共享可变 wordBbuf/shortBuf，
+        // 必须同步保护 getInputStream() 消除并发首次开页时的无锁数据竞争。
+        return synchronized(zip) {
+            if (!zip.canReadEntryData(entry)) throw IOException("ZIP 图片已加密或使用了不支持的压缩方式")
+            zip.getInputStream(entry) ?: throw IOException("无法读取 ZIP 图片")
+        }
     }
 
     override fun close() = zip.close()

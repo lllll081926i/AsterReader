@@ -81,9 +81,9 @@ class LibraryRepository(
         (books.map { records[it.id]?.book ?: if (it.id in committed) vaultShell(it) else it } + records.values.filter { it.book.id !in existing }.map { it.book })
             .sortedByDescending { it.lastReadTimestamp }
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
-    fun observePublicBooks() = combine(dao.observePublicBooks(), fileVault.records) { books, _ ->
+    fun observePublicBooks() = dao.observePublicBooks().map { books ->
         val committed = fileVault.committedIds()
-        books.filterNot { it.id in committed }
+        if (committed.isEmpty()) books else books.filterNot { it.id in committed }
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
     fun observeAccessibleBookById(id: String, unlocked: Boolean) =
         combine(dao.observeAccessibleBookById(id, unlocked), fileVault.records) { book, records ->
@@ -122,11 +122,28 @@ class LibraryRepository(
         if (!changePrivate(id) { it.copy(book = it.book.copy(title = title.ifBlank { it.book.title }, author = author,
                 series = series, synopsis = synopsis, tagsCsv = tags)) }) dao.updateMetadata(id, title, author, series, synopsis, tags)
     }
-    suspend fun addBooksToShelf(ids: List<String>, shelfId: String) {
+    suspend fun addBooksToShelf(ids: List<String>, shelfId: String) = withContext(Dispatchers.IO) {
         require(dao.getAllShelves().any { it.id == shelfId })
-        for (id in ids) if (!changePrivate(id) { it.copy(book = it.book.copy(shelfIdsCsv =
-                (it.book.shelfIdsCsv.split(',').filter(String::isNotBlank) + shelfId).distinct().joinToString(","))) })
-            dao.addBooksToShelf(listOf(id), shelfId)
+        val publicIds = mutableListOf<String>()
+        for (id in ids) {
+            if (!changePrivate(id) { it.copy(book = it.book.copy(shelfIdsCsv =
+                    (it.book.shelfIdsCsv.split(',').filter(String::isNotBlank) + shelfId).distinct().joinToString(","))) }) {
+                publicIds.add(id)
+            }
+        }
+        if (publicIds.isNotEmpty()) dao.addBooksToShelf(publicIds, shelfId)
+    }
+    suspend fun removeBooksFromShelf(ids: List<String>, shelfId: String) = withContext(Dispatchers.IO) {
+        val publicIds = mutableListOf<String>()
+        for (id in ids) {
+            if (!changePrivate(id) { record ->
+                val kept = record.book.shelfIdsCsv.split(',').map(String::trim).filter { it.isNotEmpty() && it != shelfId }
+                record.copy(book = record.book.copy(shelfIdsCsv = kept.joinToString(",")))
+            }) {
+                publicIds.add(id)
+            }
+        }
+        if (publicIds.isNotEmpty()) dao.removeBooksFromShelf(publicIds, shelfId)
     }
     suspend fun moveShelf(id: String, offset: Int) = dao.moveShelf(id, offset)
     suspend fun toggleFavorite(id: String) { if (!changePrivate(id) { it.copy(book = it.book.copy(isFavorite = !it.book.isFavorite)) }) dao.toggleFavorite(id) }
@@ -135,13 +152,73 @@ class LibraryRepository(
                 currentChapterTitle = chapter ?: it.book.currentChapterTitle, lastReadTimestamp = time)) }) dao.updateProgress(id, page, percent, badge, chapter, time)
     }
     suspend fun insertShelf(shelf: ShelfEntity) = dao.createUniqueShelf(shelf)
-    suspend fun deleteShelfById(id: String) = dao.removeShelfAndMembership(id)
+    suspend fun deleteShelfById(id: String) = withContext(Dispatchers.IO) {
+        dao.removeShelfAndMembership(id)
+        if (fileVault.unlocked) {
+            val targetIds = fileVault.records.value.values
+                .filter { id in it.book.shelfIdsCsv.split(',').map(String::trim) }
+                .map { it.book.id }
+            targetIds.forEach { bookId ->
+                runCatching {
+                    fileVault.update(bookId) { current ->
+                        val next = current.book.shelfIdsCsv.split(',').map(String::trim)
+                            .filter { it.isNotEmpty() && it != id }.joinToString(",")
+                        current.copy(book = current.book.copy(shelfIdsCsv = next))
+                    }
+                }
+            }
+        }
+    }
     suspend fun renameShelf(id: String, name: String) = dao.renameUniqueShelf(id, name)
-    suspend fun renameTag(old: String, new: String) = dao.renamePublicTag(old, new)
-    suspend fun deleteTag(tag: String) = dao.removePublicTag(tag)
+    suspend fun renameTag(old: String, new: String) = withContext(Dispatchers.IO) {
+        dao.renamePublicTag(old, new)
+        val trimmedOld = old.trim()
+        val trimmedNew = new.trim()
+        if (fileVault.unlocked && trimmedOld.isNotEmpty() && trimmedNew.isNotEmpty()) {
+            val targetIds = fileVault.records.value.values
+                .filter { trimmedOld in it.book.tagsCsv.split(',', '，').map(String::trim) }
+                .map { it.book.id }
+            targetIds.forEach { bookId ->
+                runCatching {
+                    fileVault.update(bookId) { current ->
+                        val tags = current.book.tagsCsv.split(',', '，').map(String::trim).filter(String::isNotEmpty)
+                        if (trimmedOld !in tags) current
+                        else current.copy(book = current.book.copy(tagsCsv = tags.map { if (it == trimmedOld) trimmedNew else it }.distinct().joinToString(",")))
+                    }
+                }
+            }
+        }
+    }
+    suspend fun deleteTag(tag: String) = withContext(Dispatchers.IO) {
+        dao.removePublicTag(tag)
+        val trimmed = tag.trim()
+        if (fileVault.unlocked && trimmed.isNotEmpty()) {
+            val targetIds = fileVault.records.value.values
+                .filter { trimmed in it.book.tagsCsv.split(',', '，').map(String::trim) }
+                .map { it.book.id }
+            targetIds.forEach { bookId ->
+                runCatching {
+                    fileVault.update(bookId) { current ->
+                        val tags = current.book.tagsCsv.split(',', '，').map(String::trim).filter(String::isNotEmpty)
+                        if (trimmed !in tags) current
+                        else current.copy(book = current.book.copy(tagsCsv = tags.filterNot { it == trimmed }.joinToString(",")))
+                    }
+                }
+            }
+        }
+    }
     suspend fun updateShelf(shelf: ShelfEntity) = dao.updateShelf(shelf)
     suspend fun insertAnnotation(annotation: AnnotationEntity) {
         if (!changePrivate(annotation.bookId) { it.copy(annotations = it.annotations + annotation.copy(id = fileVault.nextAnnotationId())) }) dao.insertAnnotation(annotation)
+    }
+    suspend fun updateAnnotation(annotation: AnnotationEntity) = withContext(Dispatchers.IO) {
+        if (annotation.id < 0) {
+            changePrivate(annotation.bookId) { rec ->
+                rec.copy(annotations = rec.annotations.map { if (it.id == annotation.id) annotation else it })
+            }
+        } else {
+            dao.insertAnnotation(annotation)
+        }
     }
     suspend fun deleteAnnotationById(id: Int) {
         if (id < 0) {
@@ -152,9 +229,26 @@ class LibraryRepository(
     suspend fun removeBookmark(id: String, page: Int) {
         if (!changePrivate(id) { it.copy(annotations = it.annotations.filterNot { a -> a.pageNumber == page && a.type == "BOOKMARK" }) }) dao.removeBookmark(id, page)
     }
-    suspend fun removeBooks(ids: List<String>) {
-        require(ids.none { it in fileVault.committedIds() }) { "请先导出加密作品；保险库密文不会通过移除书库记录删除" }
+    suspend fun removeBooks(ids: List<String>) = withContext(Dispatchers.IO) {
+        val committed = fileVault.committedIds()
+        require(ids.none { it in committed }) { "请先导出加密作品；保险库密文不会通过移除书库记录删除" }
+        val toRemove = ids.mapNotNull { dao.getBookById(it) }
         dao.removeBooks(ids)
+        val managedRoot = File(context.filesDir, "imports").canonicalFile
+        toRemove.forEach { book ->
+            deleteCoverFilesForBook(book.id, book.coverUrl)
+            // File.toURI().toString() 生成单斜杠 file:/...，必须用 Uri.parse().scheme == "file" 判定
+            val parsed = runCatching { Uri.parse(book.filePath) }.getOrNull()
+            if (parsed?.scheme == "file") {
+                val managed = runCatching { File(parsed.path.orEmpty()).canonicalFile }.getOrNull()
+                if (managed != null && managed.toPath().startsWith(managedRoot.toPath()) && managed.isFile) {
+                    val parent = managed.parentFile
+                    if (managed.delete() && parent != null && parent != managedRoot && parent.listFiles().isNullOrEmpty()) {
+                        parent.delete()
+                    }
+                }
+            }
+        }
     }
     suspend fun deleteRepository(id: String) = dao.deleteRepositoryById(id)
 
@@ -167,16 +261,19 @@ class LibraryRepository(
                 r.copy(reader = r.reader.copy(page = v.page, offsetFraction = v.offsetFraction, scale = v.scale, panX = v.panX, panY = v.panY)) }) dao.saveViewport(id, viewport)
     }
     suspend fun saveReadingPosition(id: String, page: Int, chapter: String?, viewport: ReaderViewport?) {
+        val now = System.currentTimeMillis()
         if (!changePrivate(id) { r ->
-            val next = page.coerceIn(1, r.book.totalPages)
+            val next = page.coerceIn(1, r.book.totalPages.coerceAtLeast(1))
             val done = r.book.statusBadge == "已读完"
             val v = viewport?.sanitized(r.book.totalPages)
-            r.copy(book = r.book.copy(currentPage = next, progressPercent = if (done) 100 else (next * 100 / r.book.totalPages).coerceAtMost(99),
+            // 与普通书一致的 30s lastReadTimestamp 节流，避免无页码变化时因时间戳不同反复写盘。
+            val timestamp = if (r.book.currentPage != next || now - r.book.lastReadTimestamp >= 30_000L) now else r.book.lastReadTimestamp
+            r.copy(book = r.book.copy(currentPage = next, progressPercent = if (done) 100 else (next * 100 / r.book.totalPages.coerceAtLeast(1)).coerceAtMost(99),
                 statusBadge = if (done) "已读完" else "在读", currentChapterTitle = chapter ?: r.book.currentChapterTitle,
-                lastReadTimestamp = System.currentTimeMillis()), reader = r.reader.copy(page = next,
+                lastReadTimestamp = timestamp), reader = r.reader.copy(page = next,
                 offsetFraction = v?.offsetFraction ?: r.reader.offsetFraction, scale = v?.scale ?: r.reader.scale,
                 panX = v?.panX ?: r.reader.panX, panY = v?.panY ?: r.reader.panY))
-        }) dao.saveReadingPosition(id, page, chapter, viewport, System.currentTimeMillis())
+        }) dao.saveReadingPosition(id, page, chapter, viewport, now)
     }
 
     suspend fun saveReaderOptions(id: String, mode: String?, fit: String?, cover: Boolean?, rtl: Boolean? = null) {
@@ -189,8 +286,15 @@ class LibraryRepository(
     // 系列
     // ------------------------------------------------------------------
 
-    suspend fun seriesBooks(series: String): List<BookEntity> =
-        if (series.isBlank()) emptyList() else observeAllBooks().first().filter { it.series == series }.sortedBy { it.seriesOrder }
+    suspend fun seriesBooks(series: String): List<BookEntity> = withContext(Dispatchers.IO) {
+        if (series.isBlank()) return@withContext emptyList()
+        val committed = fileVault.committedIds()
+        val dbBooks = dao.getSeriesBooks(series).filterNot { it.id in committed }
+        val vaultBooks = if (fileVault.unlocked) {
+            fileVault.records.value.values.map { it.book }.filter { it.series == series }
+        } else emptyList()
+        (dbBooks + vaultBooks).sortedBy { it.seriesOrder }
+    }
 
     suspend fun updateSeries(bookId: String, series: String, order: Int) {
         if (!changePrivate(bookId) { it.copy(book = it.book.copy(series = series, seriesOrder = order)) }) dao.updateSeries(bookId, series, order)
@@ -224,8 +328,7 @@ class LibraryRepository(
      */
     fun parseSeriesAndVolume(fileName: String): Pair<String, Int> {
         val cleanName = fileName.substringBeforeLast('.', fileName).trim()
-        val volumePattern = Pattern.compile("(.+?)(?:\\s+(?:vol\\.?|v)|\\s*卷|\\s*第|\\s*#)\\s*([0-9]{1,4})\\s*(?:卷|话|集|章)?$", Pattern.CASE_INSENSITIVE)
-        val matcher = volumePattern.matcher(cleanName)
+        val matcher = VOLUME_PATTERN.matcher(cleanName)
         return if (matcher.matches()) {
             val series = matcher.group(1)?.trim().orEmpty()
             val volume = matcher.group(2)?.toIntOrNull() ?: 1
@@ -429,9 +532,11 @@ class LibraryRepository(
         require(replaceId == null || linked == null || linked.id == replaceId) { "此来源已关联另一部漫画" }
         val existing = if (replaceId != null) dao.getBookById(replaceId) ?: error("作品已被移除") else linked
         if (replaceId == null && existing != null && !refreshExisting) return@withContext existing
-        val signature = images.joinToString("|") { "${it.name}:${it.size}:${it.modifiedAt}" + if (it.fingerprint.isBlank()) "" else ":${it.fingerprint}" }
+        val rawSignature = images.joinToString("|") { "${it.name}:${it.size}:${it.modifiedAt}" + if (it.fingerprint.isBlank()) "" else ":${it.fingerprint}" }
+        val signature = sha256Hex(rawSignature)
         if (replaceId == null && existing != null && existing.sourceStatus == "AVAILABLE" &&
-            existing.contentFingerprint == signature && dao.getComicPages(existing.id).size == images.size) return@withContext existing
+            (existing.contentFingerprint == signature || existing.contentFingerprint == rawSignature) &&
+            dao.getComicPages(existing.id).size == images.size) return@withContext existing
         val id = existing?.id ?: UUID.randomUUID().toString()
         val name = documentDisplayName(folderUri) ?: "未命名目录"
         val (seriesName, volOrder) = parseSeriesAndVolume(name)
@@ -481,13 +586,12 @@ class LibraryRepository(
     // 扫描
     // ------------------------------------------------------------------
 
-    private suspend fun registerScannedDocument(child: ChildEntry, format: String, name: String, repositoryId: String): BookEntity {
+    private suspend fun registerScannedDocument(child: ChildEntry, format: String, name: String, repositoryId: String, existing: BookEntity?): BookEntity {
         if (fileVault.configured) {
             dao.getBookByUri("vault-source://${fileVault.sourceTag(child.uriString)}")?.let { shell ->
                 return fileVault.records.value[shell.id]?.book ?: shell
             }
         }
-        val existing = findDocumentSource(child.uri)
         val (series, volume) = parseSeriesAndVolume(child.name)
         val source = existing?.copy(format = format, sizeBytes = child.size,
             fileSizeText = formatSize(child.size), sourceModifiedAt = child.modifiedAt,
@@ -512,14 +616,17 @@ class LibraryRepository(
     ): ScanReport = withContext(Dispatchers.IO) {
         require(rule in SUPPORTED_SCAN_RULES) { "当前仅支持每个文件作为作品，请重新添加仓库" }
         require(DocumentsContract.isTreeUri(uri)) { "请选择仓库目录" }
+        val isWebDav = WebDavRepository.isRemote(uri)
+        val storageType = if (isWebDav) "WEBDAV" else "SMARTPHONE"
         try {
-            if (!WebDavRepository.isRemote(uri)) {
+            if (!isWebDav) {
                 resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } catch (_: SecurityException) { error("此目录不支持长期授权，请选择其他本地目录") }
         val repoId = UUID.nameUUIDFromBytes(uri.toString().toByteArray()).toString()
         val repoName = name.ifBlank { "本地目录" }
-        dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), "SMARTPHONE", 0, "", "扫描中", rule, false))
+        val previousCount = dao.getRepositoryBooks(repoId).size
+        dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), storageType, previousCount, "", "扫描中", rule, false))
         var imported = 0
         var updated = 0
         var failed = 0
@@ -563,9 +670,9 @@ class LibraryRepository(
                         currentCoroutineContext().ensureActive()
                         seen.add(child.uriString)
                         onProgress(processed, discoveredWorks)
+                        val before = findDocumentSource(child.uri)
                         try {
-                            val before = findDocumentSource(child.uri)
-                            val after = registerScannedDocument(child, format, repoName, repoId)
+                            val after = registerScannedDocument(child, format, repoName, repoId, before)
                             when {
                                 before == null -> imported++
                                 after.totalPages != before.totalPages || after.sizeBytes != before.sizeBytes ||
@@ -580,7 +687,7 @@ class LibraryRepository(
                         } catch (failure: Exception) {
                             failed++
                             failureReasons.add(scanFailureReason(failure))
-                            findDocumentSource(child.uri)?.let { seen.add(it.filePath); dao.updateSourceStatus(it.id, "ERROR") }
+                            before?.let { seen.add(it.filePath); dao.updateSourceStatus(it.id, "ERROR") }
                         }
                         onProgress(++processed, discoveredWorks)
                     }
@@ -599,7 +706,6 @@ class LibraryRepository(
                                 else -> unchanged++
                             }
                             if (after.isVaultProtected || after.isVaultEncrypted) hidden++
-                            seen.add(parentUri)
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
@@ -613,18 +719,18 @@ class LibraryRepository(
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             withContext(kotlinx.coroutines.NonCancellable) {
-                dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), "SMARTPHONE",
-                    imported, "", "扫描已取消", rule, false))
+                dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), storageType,
+                    dao.getRepositoryBooks(repoId).size, "", "扫描已取消", rule, false))
             }
             throw cancelled
         } catch (failure: Exception) {
-            dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), "SMARTPHONE",
-                imported, "", "扫描未完成", rule, false))
+            dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), storageType,
+                dao.getRepositoryBooks(repoId).size, "", "扫描未完成", rule, false))
             throw failure
         }
         currentCoroutineContext().ensureActive()
         val missing = dao.reconcileSources(repoId, seen)
-        dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), "SMARTPHONE",
+        dao.insertRepository(RepositoryEntity(repoId, repoName, uri.toString(), storageType,
             dao.getRepositoryBooks(repoId).size, "", java.time.Instant.now().toString(), rule, failed == 0 && missing == 0))
         if (WebDavRepository.isRemote(uri)) {
             val shelfId = UUID.nameUUIDFromBytes("webdav-shelf:$uri".toByteArray()).toString()
@@ -665,17 +771,15 @@ class LibraryRepository(
         val record = fileVault.records.value[book.id] ?: error("请先解锁文件保险库")
         if (record.pageSizes.isNotEmpty()) {
             val offsets = record.pageSizes.runningFold(0L, Long::plus)
-            PageSource.Directory(record.pageSizes.size) { number ->
+            // 整个会话复用单个 Crypto.Reader，保留 2-Chunk 解密缓存，避免每页重解密 1MB 块。
+            val sharedReader = fileVault.openReader(book.id)
+            PageSource.Directory(
+                pageCount = record.pageSizes.size,
+                concurrent = false,
+                release = { fileVault.release(sharedReader) }
+            ) { number ->
                 require(number in 1..record.pageSizes.size)
-                val reader = fileVault.openReader(book.id)
-                try {
-                    object : java.io.FilterInputStream(reader.stream(offsets[number - 1], record.pageSizes[number - 1])) {
-                        override fun close() { try { super.close() } finally { fileVault.release(reader) } }
-                    }
-                } catch (failure: Throwable) {
-                    fileVault.release(reader)
-                    throw failure
-                }
+                sharedReader.stream(offsets[number - 1], record.pageSizes[number - 1])
             }
         } else if (book.format == "PDF") {
             val proxy = com.example.data.local.vault.VaultProxySource(context, fileVault, book.id)
@@ -696,12 +800,37 @@ class LibraryRepository(
         }
     } else {
         val uri = Uri.parse(book.filePath)
-        val zip = if (book.format.uppercase(java.util.Locale.ROOT) in setOf("ZIP", "CBZ")) openLocalZip(uri) else null
-        if (zip != null) PageSource.Archive(zip)
-        else {
-            val direct = openLocalDocument(uri)
-            if (direct != null) PageSource.Document(direct.file, book.format, owned = false, release = direct::close)
-            else PageSource.Document(localCopy(book), book.format, owned = false)
+        val upperFormat = book.format.uppercase(java.util.Locale.ROOT)
+        if (WebDavRepository.isRemote(uri)) {
+            val docId = DocumentsContract.getDocumentId(uri)
+            // 远程大型 CBZ/ZIP 优先走 HTTP Range 随机读取秒开流式翻页，无需等待整本下载；
+            // 若已有完整本地缓存或不支持 Range，则直接复用 cacheDir/webdav/ 文件，零二次落盘拷贝。
+            val streamingChannel = if (upperFormat in setOf("ZIP", "CBZ")) {
+                try { remoteSource.openRangeChannel(docId) }
+                catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+            } else null
+            if (streamingChannel != null) {
+                try {
+                    PageSource.Archive(ComicArchives.openZip(streamingChannel))
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    runCatching { streamingChannel.close() }
+                    throw cancelled
+                } catch (_: Throwable) {
+                    runCatching { streamingChannel.close() }
+                    PageSource.Document(remoteSource.open(docId), book.format, owned = false)
+                }
+            } else {
+                PageSource.Document(remoteSource.open(docId), book.format, owned = false)
+            }
+        } else {
+            val zip = if (upperFormat in setOf("ZIP", "CBZ")) openLocalZip(uri) else null
+            if (zip != null) PageSource.Archive(zip)
+            else {
+                val direct = openLocalDocument(uri)
+                if (direct != null) PageSource.Document(direct.file, book.format, owned = false, release = direct::close)
+                else PageSource.Document(localCopy(book), book.format, owned = false)
+            }
         }
     }
 
@@ -778,24 +907,48 @@ class LibraryRepository(
     fun trimPageMemory() = renderSession.trimMemory()
 
     suspend fun closeReadSession(bookId: String? = null) {
-        val expectedKey = if (bookId == null) null else getBookById(bookId)?.let(::sourceKey) ?: return
-        renderSession.close(expectedKey)
+        if (bookId == null) {
+            renderSession.close(null)
+            return
+        }
+        val book = getBookById(bookId)
+        if (book == null || book.isVaultEncrypted || bookId in fileVault.committedIds()) {
+            // 锁库后 sessionToken 已递增，按前缀匹配释放旧加密会话句柄
+            renderSession.closeIfKeyStartsWith("secure:$bookId:")
+            return
+        }
+        renderSession.close(sourceKey(book))
     }
+
+    private val vaultPurgeFlagFile get() = File(context.noBackupFilesDir, "vault-db-purge.pending")
 
     suspend fun initializeOrUnlockFileVault(password: CharArray, create: Boolean) = withContext(Dispatchers.IO) {
         val coroutine = currentCoroutineContext()
         fileVault.open(password, create) { coroutine.ensureActive() }
-        // 元数据提交后、数据库去敏前崩溃时，解锁后重放去敏操作。
+        // 元数据提交后、数据库去敏前崩溃时，解锁后重放去敏操作；并按持久化标记补跑上次因 WAL 忙延后的 VACUUM。
+        var cleanedAnyPlaintext = false
         fileVault.records.value.values.forEach { record ->
             val existing = dao.getBookById(record.book.id)
-            if (existing != null && !existing.isVaultEncrypted) dao.commitVaultShell(vaultShell(record.book,
-                "vault-source://${fileVault.sourceTag(existing.filePath)}"))
+            if (existing != null && !existing.isVaultEncrypted) {
+                vaultPurgeFlagFile.parentFile?.mkdirs()
+                vaultPurgeFlagFile.writeText("1")
+                dao.commitVaultShell(vaultShell(record.book,
+                    "vault-source://${fileVault.sourceTag(existing.filePath)}"))
+                deleteCoverFilesForBook(record.book.id, existing.coverUrl)
+                cleanedAnyPlaintext = true
+            }
+        }
+        if (cleanedAnyPlaintext || vaultPurgeFlagFile.exists()) {
+            if (purgeDeletedMetadata(strict = false)) {
+                vaultPurgeFlagFile.delete()
+            }
+            if (cleanedAnyPlaintext) {
+                File(context.cacheDir, "read").listFiles()?.forEach { it.delete() }
+                remoteSource.clearCache()
+            }
         }
         if (fileVault.records.value.isNotEmpty()) {
-            purgeDeletedMetadata()
-            File(context.cacheDir, "read").listFiles()?.forEach { it.delete() }
-            remoteSource.clearCache()
-            fileVault.committedIds().forEach { File(context.cacheDir, "covers/$it.jpg").delete() }
+            fileVault.committedIds().forEach { deleteCoverFilesForBook(it) }
             fileVault.records.value.values.forEach { cleanupManagedVaultOriginal(it) }
         }
     }
@@ -860,12 +1013,17 @@ class LibraryRepository(
             }
             val saved = fileVault.create(record, length, input, active)
             // 密文及元数据均已提交后，普通库仅保留随机标识与来源 HMAC。
+            vaultPurgeFlagFile.parentFile?.mkdirs()
+            vaultPurgeFlagFile.writeText("1")
             dao.commitVaultShell(vaultShell(saved.book, "vault-source://${fileVault.sourceTag(book.filePath)}"))
-            purgeDeletedMetadata()
+            if (purgeDeletedMetadata(strict = false)) {
+                vaultPurgeFlagFile.delete()
+            }
             cleanupManagedVaultOriginal(saved)
-            File(context.cacheDir, "covers/$id.jpg").delete()
+            deleteCoverFilesForBook(id, book.coverUrl)
             // 阅读副本均为可再生缓存，清理防止原明文副本继续留在应用缓存。
             File(context.cacheDir, "read").listFiles()?.forEach { it.delete() }
+            if (WebDavRepository.isRemote(Uri.parse(book.filePath))) remoteSource.clearCache()
             context.imageLoader.memoryCache?.clear()
             context.imageLoader.diskCache?.clear()
         }
@@ -886,15 +1044,28 @@ class LibraryRepository(
         val sourceDigest = source.inputStream().use { digestStream(it, active) }
         require(java.security.MessageDigest.isEqual(verified, sourceDigest)) { "应用持有副本已变化，保留源文件" }
         active()
+        val parent = source.parentFile
         require(source.delete()) { "应用持有明文副本清理失败" }
+        if (parent != null && parent != ownedRoot && parent.listFiles().isNullOrEmpty()) parent.delete()
     }
-    private fun purgeDeletedMetadata() {
+    private fun purgeDeletedMetadata(strict: Boolean = false): Boolean {
         val database = AsterDatabase.getDatabase(context).openHelper.writableDatabase
-        database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
-            require(cursor.moveToFirst() && cursor.getInt(0) == 0) { "数据库整理未完成，请保持原文件并重试" }
+        var busy = 1
+        repeat(4) { attempt ->
+            database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
+                if (cursor.moveToFirst()) busy = cursor.getInt(0)
+            }
+            if (busy == 0) return@repeat
+            if (attempt < 3) Thread.sleep(30L * (attempt + 1))
         }
-        database.execSQL("VACUUM")
+        if (busy != 0) {
+            if (strict) error("数据库整理未完成，请保持原文件并重试")
+            database.query("PRAGMA wal_checkpoint(PASSIVE)").use { it.moveToFirst() }
+            return false
+        }
+        val vacuumOk = runCatching { database.execSQL("VACUUM") }.isSuccess
         database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+        return vacuumOk
     }
 
     suspend fun changeFileVaultPassword(current: CharArray, password: CharArray) = withContext(Dispatchers.IO) { fileVault.changePassword(current, password) }
@@ -1014,14 +1185,24 @@ class LibraryRepository(
             val book = getBookById(bookId) ?: return@withContext false
             if (page !in 1..book.totalPages) return@withContext false
             val bitmap = renderPage(bookId, page, 300 * 450)
+            // 不直接压缩可能来自渲染缓存的超大图，也绝不回收缓存中的原位图
+            val resized = if (bitmap.width > 720 || bitmap.height > 1080) {
+                val ratio = minOf(720f / bitmap.width, 1080f / bitmap.height)
+                Bitmap.createScaledBitmap(bitmap, (bitmap.width * ratio).toInt().coerceAtLeast(1),
+                    (bitmap.height * ratio).toInt().coerceAtLeast(1), true)
+            } else null
+            val targetBitmap = resized ?: bitmap
             val memory = java.io.ByteArrayOutputStream()
             try {
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 86, memory)
+                targetBitmap.compress(Bitmap.CompressFormat.JPEG, 86, memory)
                 val bytes = memory.toByteArray()
                 try { fileVault.update(bookId) { it.copy(book = it.book.copy(coverPage = page),
                     cover = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)) } }
                 finally { bytes.fill(0) }
-            } finally { memory.reset() }
+            } finally {
+                memory.reset()
+                resized?.recycle()
+            }
             return@withContext true
         }
         val book = dao.getBookById(bookId) ?: return@withContext false
@@ -1406,21 +1587,26 @@ class LibraryRepository(
     private fun scaleDown(source: Bitmap, maxWidth: Int, maxHeight: Int): Bitmap {
         if (source.width <= maxWidth && source.height <= maxHeight) return source
         val ratio = minOf(maxWidth.toFloat() / source.width, maxHeight.toFloat() / source.height)
-        val scaled = Bitmap.createScaledBitmap(
-            source,
-            (source.width * ratio).toInt().coerceAtLeast(1),
-            (source.height * ratio).toInt().coerceAtLeast(1),
-            true
-        )
-        if (scaled !== source) source.recycle()
-        return scaled
+        return try {
+            val scaled = Bitmap.createScaledBitmap(
+                source,
+                (source.width * ratio).toInt().coerceAtLeast(1),
+                (source.height * ratio).toInt().coerceAtLeast(1),
+                true
+            )
+            if (scaled !== source) source.recycle()
+            scaled
+        } catch (failure: Throwable) {
+            source.recycle()
+            throw failure
+        }
     }
 
     private fun writeBitmap(source: Bitmap, target: File): String? {
         val bitmap = scaleDown(source, COVER_WIDTH, COVER_HEIGHT)
         return try {
             target.parentFile?.mkdirs()
-            target.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it)) }
+            target.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 86, it)) }
             target.absolutePath
         } finally {
             bitmap.recycle()
@@ -1434,10 +1620,85 @@ class LibraryRepository(
         if (candidate.parentFile == coversRoot && candidate.isFile) candidate.delete()
     }
 
-    private fun newCoverFile(id: String): File {
-        val name = java.security.MessageDigest.getInstance("SHA-256").digest(id.toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        return File(context.cacheDir, "covers/v3-$name-${UUID.randomUUID()}.jpg")
+    /** 彻底清理某作品的所有明文封面（兼容新版 v3-<sha256>-<uuid>.jpg 与旧版 <id>.jpg）。 */
+    private fun deleteCoverFilesForBook(id: String, coverUrl: String = "") {
+        val coversDir = File(context.cacheDir, "covers")
+        if (coversDir.isDirectory) {
+            val hashPrefix = "v3-${sha256Hex(id)}-"
+            coversDir.listFiles()?.forEach { file ->
+                if (file.isFile && (file.name == "$id.jpg" || file.name.startsWith(hashPrefix))) {
+                    file.delete()
+                }
+            }
+        }
+        if (coverUrl.isNotBlank()) deleteOldCoverFile(coverUrl, "")
+    }
+
+    private fun newCoverFile(id: String): File =
+        File(context.cacheDir, "covers/v3-${sha256Hex(id)}-${UUID.randomUUID()}.jpg")
+
+    private fun sha256Hex(text: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+        val chars = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(chars)
+    }
+
+    data class StorageUsage(
+        val coverCacheBytes: Long = 0L,
+        val readCacheBytes: Long = 0L,
+        val webDavCacheBytes: Long = 0L,
+        val imageCacheBytes: Long = 0L,
+        val vaultBytes: Long = 0L,
+        val importsBytes: Long = 0L
+    ) {
+        val totalCacheBytes: Long get() = coverCacheBytes + readCacheBytes + webDavCacheBytes + imageCacheBytes
+    }
+
+    suspend fun computeStorageUsage(): StorageUsage = withContext(Dispatchers.IO) {
+        fun dirSize(dir: File): Long = if (!dir.isDirectory) 0L else dir.walkTopDown().filter(File::isFile).sumOf(File::length)
+        StorageUsage(
+            coverCacheBytes = dirSize(File(context.cacheDir, "covers")),
+            readCacheBytes = dirSize(File(context.cacheDir, "read")),
+            webDavCacheBytes = remoteSource.cacheSizeBytes(),
+            imageCacheBytes = dirSize(File(context.cacheDir, "image_cache")),
+            vaultBytes = fileVault.totalStorageBytes(),
+            importsBytes = dirSize(File(context.filesDir, "imports"))
+        )
+    }
+
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    suspend fun clearCacheCategory(category: String): Long = withContext(Dispatchers.IO) {
+        fun dirSize(dir: File): Long = if (!dir.isDirectory) 0L else dir.walkTopDown().filter(File::isFile).sumOf(File::length)
+        fun clearDir(dir: File): Long {
+            val size = dirSize(dir)
+            if (dir.isDirectory) dir.listFiles()?.forEach { it.deleteRecursively() }
+            return size
+        }
+        when (category) {
+            "read" -> {
+                closeReadSession()
+                localCopyMutex.withLock { clearDir(File(context.cacheDir, "read")) }
+            }
+            "webdav" -> {
+                closeReadSession()
+                remoteSource.clearCache()
+            }
+            "covers" -> {
+                val imageCacheBytes = dirSize(File(context.cacheDir, "image_cache"))
+                val cleared = clearDir(File(context.cacheDir, "covers")) + imageCacheBytes
+                context.imageLoader.memoryCache?.clear()
+                context.imageLoader.diskCache?.clear()
+                cleared
+            }
+            else -> {
+                clearRegenerableDiskCache()
+            }
+        }
     }
 
     private class LocalDocument(val file: File, private val descriptor: ParcelFileDescriptor? = null) : java.io.Closeable {
@@ -1468,6 +1729,12 @@ class LibraryRepository(
     }
 
     private suspend fun <T> withTemporaryCopy(uri: Uri, block: (File) -> T): T {
+        if (WebDavRepository.isRemote(uri)) {
+            // 直接复用 WebDAV 本地缓存文件，消除第二次整本磁盘拷贝
+            val cached = remoteSource.open(DocumentsContract.getDocumentId(uri))
+            currentCoroutineContext().ensureActive()
+            return block(cached)
+        }
         openLocalDocument(uri)?.use { direct ->
             currentCoroutineContext().ensureActive()
             return block(direct.file)
@@ -1622,11 +1889,13 @@ class LibraryRepository(
         withContext(Dispatchers.IO) { LibraryBackup.import(dao, stream) }
 
     companion object {
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+        private val VOLUME_PATTERN = Pattern.compile("(.+?)(?:\\s+(?:vol\\.?|v)|\\s*卷|\\s*第|\\s*#)\\s*([0-9]{1,4})\\s*(?:卷|话|集|章)?$", Pattern.CASE_INSENSITIVE)
         private const val COVER_WIDTH = 1080
         private const val COVER_HEIGHT = 1620
         const val DEFAULT_PAGE_PIXELS = 2_500_000
-        const val ZOOMED_PAGE_PIXELS = 6_000_000
-        private const val MAX_LOCAL_COPY_BYTES = 1024L * 1024 * 1024
+        const val ZOOMED_PAGE_PIXELS = 4_500_000
+        private const val MAX_LOCAL_COPY_BYTES = 768L * 1024 * 1024
 
         /** UI 与扫描实现共享，避免两处硬编码规则字符串不一致。 */
         const val DEFAULT_SCAN_RULE = "每个文件作为作品"
@@ -1637,8 +1906,13 @@ class LibraryRepository(
         private val ARCHIVE_EXTENSIONS = setOf("CBZ", "ZIP", "CBR", "RAR", "CB7", "7Z", "CBT", "TAR", "EPUB", "PDF")
         val IMAGE_EXTENSIONS = setOf("JPG", "JPEG", "JPE", "JFIF", "PNG", "WEBP", "BMP", "GIF", "AVIF", "HEIC", "HEIF")
 
-        fun formatSize(bytes: Long): String =
-            if (bytes <= 0) "大小未知" else String.format(Locale.ROOT, "%.2f MB", bytes / 1048576.0)
+        fun formatSize(bytes: Long): String = when {
+            bytes <= 0L -> "大小未知"
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0)
+            bytes < 1024L * 1024L * 1024L -> String.format(Locale.ROOT, "%.2f MB", bytes / 1048576.0)
+            else -> String.format(Locale.ROOT, "%.2f GB", bytes / 1073741824.0)
+        }
 
         fun naturalCompare(left: String, right: String): Int {
             var a = 0

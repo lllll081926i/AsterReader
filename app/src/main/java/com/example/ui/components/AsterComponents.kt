@@ -9,6 +9,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.selected
 import com.asterreader.core.designsystem.AsterMotion
 import com.asterreader.core.designsystem.LocalAsterReduceMotion
@@ -141,18 +144,21 @@ fun AppleFloatingBottomDock(
             ) {
                 val selectedIndex = dockItems.indexOf(currentDestination).coerceAtLeast(0)
                 val tabCount = dockItems.size.coerceAtLeast(1)
-                val pillPosition = androidx.compose.runtime.remember {
-                    androidx.compose.animation.core.Animatable(selectedIndex.toFloat())
-                }
-                androidx.compose.runtime.LaunchedEffect(selectedIndex, tabCount, reduceMotion) {
-                    val target = selectedIndex.toFloat().coerceIn(0f, (tabCount - 1).coerceAtLeast(0).toFloat())
-                    if (reduceMotion) {
-                        pillPosition.snapTo(target)
+                // 记录每个 Tab 的真实布局坐标（leftPx to widthPx），消除大字体/窄屏/3↔4 Tab 切换时数学等分导致的胶囊错位
+                val tabBounds = remember { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Float, Float>>() }
+                val pillX = remember { androidx.compose.animation.core.Animatable(0f) }
+                val pillW = remember { androidx.compose.animation.core.Animatable(0f) }
+                val targetBound = tabBounds[selectedIndex]
+                androidx.compose.runtime.LaunchedEffect(selectedIndex, targetBound, reduceMotion) {
+                    val (tx, tw) = targetBound ?: return@LaunchedEffect
+                    if (pillW.value <= 0f || reduceMotion) {
+                        pillX.snapTo(tx)
+                        pillW.snapTo(tw)
                     } else {
-                        pillPosition.animateTo(
-                            targetValue = target,
-                            animationSpec = AsterMotion.dockPillSpringSpec
-                        )
+                        kotlinx.coroutines.coroutineScope {
+                            launch { pillX.animateTo(tx, AsterMotion.dockPillSpringSpec) }
+                            launch { pillW.animateTo(tw, AsterMotion.dockPillSpringSpec) }
+                        }
                     }
                 }
                 val pillColor = colorScheme.secondaryContainer
@@ -160,22 +166,31 @@ fun AppleFloatingBottomDock(
                     modifier = Modifier
                         .weight(1f)
                         .drawBehind {
-                            val tabGapPx = com.asterreader.core.designsystem.AsterLayout.FloatingDockTabGap.toPx()
-                            val totalGapPx = tabGapPx * (tabCount - 1)
-                            val tabWidth = ((size.width - totalGapPx) / tabCount).coerceAtLeast(0f)
-                            val rawOffset = pillPosition.value * (tabWidth + tabGapPx)
-                            val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
-                                (size.width - tabWidth - rawOffset).coerceIn(0f, (size.width - tabWidth).coerceAtLeast(0f))
-                            } else {
-                                rawOffset.coerceIn(0f, (size.width - tabWidth).coerceAtLeast(0f))
-                            }
                             val radius = size.height / 2f
-                            drawRoundRect(
-                                color = pillColor,
-                                topLeft = androidx.compose.ui.geometry.Offset(x, 0f),
-                                size = androidx.compose.ui.geometry.Size(tabWidth, size.height),
-                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius, radius)
-                            )
+                            if (pillW.value > 0f) {
+                                drawRoundRect(
+                                    color = pillColor,
+                                    topLeft = androidx.compose.ui.geometry.Offset(pillX.value.coerceIn(0f, (size.width - pillW.value).coerceAtLeast(0f)), 0f),
+                                    size = androidx.compose.ui.geometry.Size(pillW.value.coerceAtMost(size.width), size.height),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius, radius)
+                                )
+                            } else {
+                                val tabGapPx = com.asterreader.core.designsystem.AsterLayout.FloatingDockTabGap.toPx()
+                                val totalGapPx = tabGapPx * (tabCount - 1)
+                                val tabWidth = ((size.width - totalGapPx) / tabCount).coerceAtLeast(0f)
+                                val rawOffset = selectedIndex * (tabWidth + tabGapPx)
+                                val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
+                                    (size.width - tabWidth - rawOffset).coerceIn(0f, (size.width - tabWidth).coerceAtLeast(0f))
+                                } else {
+                                    rawOffset.coerceIn(0f, (size.width - tabWidth).coerceAtLeast(0f))
+                                }
+                                drawRoundRect(
+                                    color = pillColor,
+                                    topLeft = androidx.compose.ui.geometry.Offset(x, 0f),
+                                    size = androidx.compose.ui.geometry.Size(tabWidth, size.height),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(radius, radius)
+                                )
+                            }
                         }
                 ) {
                     Row(
@@ -183,7 +198,7 @@ fun AppleFloatingBottomDock(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(com.asterreader.core.designsystem.AsterLayout.FloatingDockTabGap)
                     ) {
-                        dockItems.forEach { dest ->
+                        dockItems.forEachIndexed { index, dest ->
                             val selected = dest == currentDestination
                             val contentColor by animateColorAsState(
                                 targetValue = if (selected) colorScheme.onSecondaryContainer else colorScheme.onSurfaceVariant,
@@ -197,7 +212,7 @@ fun AppleFloatingBottomDock(
                             )
                             val iconScale by animateFloatAsState(
                                 targetValue = if (selected && !reduceMotion) 1.08f else 1f,
-                                animationSpec = AsterMotion.fastSpatialSpec,
+                                animationSpec = if (reduceMotion) snap() else AsterMotion.fastSpatialSpec,
                                 label = "dock_scale_${dest.name}"
                             )
 
@@ -206,6 +221,13 @@ fun AppleFloatingBottomDock(
                                     .weight(1f)
                                     .widthIn(min = com.asterreader.core.designsystem.AsterLayout.FloatingDockTabWidth)
                                     .heightIn(min = com.asterreader.core.designsystem.AsterLayout.TouchTarget)
+                                    .onPlaced { coords ->
+                                        val left = coords.positionInParent().x
+                                        val width = coords.size.width.toFloat()
+                                        if (tabBounds[index] != (left to width)) {
+                                            tabBounds[index] = left to width
+                                        }
+                                    }
                                     .clip(androidx.compose.foundation.shape.CircleShape)
                                     .asterBounceClick { onSelectDestination(dest) }
                                     .padding(horizontal = 8.dp, vertical = 6.dp)

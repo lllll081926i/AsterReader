@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -34,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -77,7 +79,9 @@ fun ReadingStatsScreen(
         Column(
             modifier = Modifier
                 .weight(1f)
+                .widthIn(max = com.asterreader.core.designsystem.AsterLayout.SettingsContentMaxWidth)
                 .fillMaxWidth()
+                .align(Alignment.CenterHorizontally)
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -129,6 +133,7 @@ fun ReadingStatsScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 StatTile("近 7 天", stats.weekText, Modifier.weight(1f))
+                StatTile("连续阅读", "${stats.streakDays} 天", Modifier.weight(1f))
                 StatTile("累计", stats.totalHoursText, Modifier.weight(1f))
             }
 
@@ -217,7 +222,8 @@ private fun StatTile(label: String, value: String, modifier: Modifier) {
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(8.dp))
             Text(
@@ -229,55 +235,65 @@ private fun StatTile(label: String, value: String, modifier: Modifier) {
     }
 }
 
-/** 7 根柱子，按当周最大值归一化；带入场动画，今天高亮。 */
+/** 7 根柱子，按当周最大值归一化；缓存渐变画刷，避免动画每帧重复分配。 */
 @Composable
 private fun WeekBars(days: List<ReadingStatsStore.DailyMinutes>) {
-    val peak = (days.maxOfOrNull { it.minutes } ?: 0).coerceAtLeast(1)
+    val peak = remember(days) { (days.maxOfOrNull { it.minutes } ?: 0).coerceAtLeast(1) }
     val colorScheme = MaterialTheme.colorScheme
-    val today = LocalDate.now()
-    val weekday = listOf("一", "二", "三", "四", "五", "六", "日")
+    val today = remember(days) { LocalDate.now() }
+    val weekday = remember { listOf("一", "二", "三", "四", "五", "六", "日") }
+    val todayBrush = remember(colorScheme.primary, colorScheme.primaryContainer) {
+        Brush.verticalGradient(listOf(colorScheme.primary, colorScheme.primaryContainer))
+    }
+    val normalBrush = remember(colorScheme.primary, colorScheme.primaryContainer) {
+        Brush.verticalGradient(listOf(colorScheme.primaryContainer, colorScheme.primary.copy(alpha = 0.7f)))
+    }
+    val reduceMotion = com.asterreader.core.designsystem.LocalAsterReduceMotion.current
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(104.dp),
+            .height(116.dp),
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         days.forEachIndexed { index, day ->
-            val ratio by animateFloatAsState(
+            val ratioState = animateFloatAsState(
                 targetValue = (day.minutes.toFloat() / peak).coerceIn(0f, 1f),
-                animationSpec = com.asterreader.core.designsystem.AsterMotion.effectsSpec(com.asterreader.core.designsystem.LocalAsterReduceMotion.current),
+                animationSpec = com.asterreader.core.designsystem.AsterMotion.effectsSpec(reduceMotion),
                 label = "stats_bar_$index"
             )
-            val barBrush = Brush.verticalGradient(
-                colors = if (day.day == today) {
-                    listOf(colorScheme.primary, colorScheme.primaryContainer)
-                } else {
-                    listOf(colorScheme.primaryContainer, colorScheme.primary.copy(alpha = 0.7f))
-                }
-            )
-            Box(
+            val barBrush = if (day.day == today) todayBrush else normalBrush
+            Column(
                 modifier = Modifier.weight(1f).fillMaxSize().semantics {
                     contentDescription = "${day.day}，阅读 ${day.minutes} 分钟"
                 },
-                contentAlignment = Alignment.BottomCenter
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Canvas(modifier = Modifier.fillMaxWidth(0.62f).fillMaxSize()) {
-                    val corner = CornerRadius(size.width / 3f)
-                    drawRoundRect(
-                        color = colorScheme.surfaceContainerHighest,
-                        topLeft = Offset.Zero,
-                        size = size,
-                        cornerRadius = corner
-                    )
-                    val barHeight = size.height * ratio
-                    if (barHeight > 0f) {
+                Text(
+                    text = if (day.minutes > 0) "${day.minutes}" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (day.day == today) colorScheme.primary else colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+                Spacer(Modifier.height(4.dp))
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+                    Canvas(modifier = Modifier.fillMaxWidth(0.58f).fillMaxSize()) {
+                        val corner = CornerRadius(size.width / 3f)
                         drawRoundRect(
-                            brush = barBrush,
-                            topLeft = Offset(0f, size.height - barHeight),
-                            size = Size(size.width, barHeight),
+                            color = colorScheme.surfaceContainerHighest,
+                            topLeft = Offset.Zero,
+                            size = size,
                             cornerRadius = corner
                         )
+                        val barHeight = size.height * ratioState.value
+                        if (barHeight > 0f) {
+                            drawRoundRect(
+                                brush = barBrush,
+                                topLeft = Offset(0f, size.height - barHeight),
+                                size = Size(size.width, barHeight),
+                                cornerRadius = corner
+                            )
+                        }
                     }
                 }
             }

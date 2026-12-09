@@ -161,7 +161,17 @@ fun AppLockScreen(
     var checkingPin by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    val availability = remember(context) { SystemBiometrics.availability(context) }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var availability by remember(context) { mutableStateOf(SystemBiometrics.availability(context)) }
+    DisposableEffect(owner, context) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                availability = SystemBiometrics.availability(context)
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
     val biometricReady = uiState.biometricUnlockEnabled && availability == SystemBiometrics.Availability.READY
 
     val launchBiometric = rememberSystemBiometricLauncher(
@@ -174,14 +184,14 @@ fun AppLockScreen(
         }
     )
 
-    // 冷却倒计时；结束后自动清掉提示
+    // 冷却倒计时；结束后自动清掉冷却提示，不留死报错
     LaunchedEffect(uiState.pinLockedUntilMs) {
         while (viewModel.pinLockRemainingSeconds() > 0) {
             remainingSeconds = viewModel.pinLockRemainingSeconds()
             delay(1000)
         }
         remainingSeconds = 0
-        if (error?.contains("30 秒") == true) error = null
+        if (error?.contains("秒") == true || error?.contains("过多") == true) error = null
     }
 
     // 进入锁屏时，如果设备支持且用户开启了生物识别，主动弹一次系统验证
@@ -216,13 +226,15 @@ fun AppLockScreen(
         }
     }
 
-    val shade = Brush.verticalGradient(
-        listOf(
-            colorScheme.primaryContainer.copy(alpha = if (asterColors.isDark) 0.20f else 0.14f),
-            colorScheme.surface,
-            colorScheme.surface
+    val shade = remember(colorScheme.primaryContainer, colorScheme.surface, asterColors.isDark) {
+        Brush.verticalGradient(
+            listOf(
+                colorScheme.primaryContainer.copy(alpha = if (asterColors.isDark) 0.20f else 0.14f),
+                colorScheme.surface,
+                colorScheme.surface
+            )
         )
-    )
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -288,9 +300,9 @@ fun AppLockScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = error ?: if (remainingSeconds > 0) "请 $remainingSeconds 秒后重试" else "",
+                    text = if (remainingSeconds > 0) "尝试次数过多，请 $remainingSeconds 秒后重试" else error.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (error != null) colorScheme.error else colorScheme.onSurfaceVariant,
+                    color = if (remainingSeconds > 0 || error != null) colorScheme.error else colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     maxLines = 2
                 )
@@ -358,10 +370,15 @@ fun SystemSecurityAuthPromptSheet(
     var remainingSeconds by remember { mutableLongStateOf(viewModel.pinLockRemainingSeconds()) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(sheetState.pinLockedUntilMs) {
+        var hadCooldown = false
         do {
             remainingSeconds = viewModel.pinLockRemainingSeconds()
-            if (remainingSeconds > 0) delay(1000)
+            if (remainingSeconds > 0) {
+                hadCooldown = true
+                delay(1000)
+            }
         } while (remainingSeconds > 0)
+        if (hadCooldown) error = null
     }
 
     val availability = remember(context) { SystemBiometrics.availability(context) }
@@ -465,11 +482,22 @@ fun SystemSecurityAuthPromptSheet(
 @Composable
 private fun PinErrorShake(token: Int, reduceMotion: Boolean, content: @Composable () -> Unit) {
     val offset = remember { Animatable(0f) }
-    LaunchedEffect(token) {
-        if (token == 0 || reduceMotion) return@LaunchedEffect
-        listOf(10f, -10f, 8f, -8f, 4f, -4f, 0f).forEach { value ->
-            offset.animateTo(value, com.asterreader.core.designsystem.AsterMotion.errorShakeSpec)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val ampPx = remember(density) { with(density) { 10.dp.toPx() } }
+    LaunchedEffect(token, reduceMotion) {
+        if (token == 0 || reduceMotion) {
+            offset.snapTo(0f)
+            return@LaunchedEffect
         }
+        offset.snapTo(ampPx)
+        offset.animateTo(
+            targetValue = 0f,
+            animationSpec = androidx.compose.animation.core.spring(
+                dampingRatio = 0.24f,
+                stiffness = 1200f
+            ),
+            initialVelocity = -ampPx * 12f
+        )
     }
     Box(modifier = Modifier.graphicsLayer { translationX = offset.value }) {
         content()

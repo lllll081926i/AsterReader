@@ -42,6 +42,16 @@ fun FileVaultContent(state: AsterUiState, model: AsterViewModel, section: String
     val credentials = !state.fileVaultOpen || exporting || restore || changing
     val newPassword = creating || exporting || changing
     val busy = state.fileVaultBusy
+    var wasBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(busy) {
+        if (wasBusy && !busy && state.fileVaultError == null) {
+            restore = false
+            changing = false
+            target = null
+            acknowledged = false
+        }
+        wasBusy = busy
+    }
 
     if (busy) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -67,30 +77,50 @@ fun FileVaultContent(state: AsterUiState, model: AsterViewModel, section: String
                     label = { Text("口令") }, singleLine = true, enabled = !busy,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     visualTransformation = if (revealGenerated) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { revealGenerated = !revealGenerated }) {
+                            Icon(if (revealGenerated) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, contentDescription = "显示或隐藏口令")
+                        }
+                    },
+                    isError = newPassword && password.isNotEmpty() && password.length < 12,
+                    supportingText = if (newPassword) ({
+                        Text(if (password.isNotEmpty() && password.length < 12) "口令长度至少 12 位" else "需至少 12 位字符")
+                    }) else null,
                     modifier = Modifier.fillMaxWidth())
                 if (newPassword) {
                     OutlinedTextField(confirmation, { confirmation = it.take(256) }, label = { Text("确认口令") },
                         singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        isError = confirmation.isNotEmpty() && confirmation != password,
+                        supportingText = if (confirmation.isNotEmpty() && confirmation != password) ({
+                            Text("两次输入的口令不一致")
+                        }) else null,
+                        modifier = Modifier.fillMaxWidth())
                     TextButton(enabled = !busy, onClick = {
                         model.generateFileVaultPassword { generated -> password = generated; confirmation = generated; revealGenerated = true }
                     }) { Icon(Icons.Outlined.Key, null, Modifier.size(AsterLayout.HeaderIconSize)); Spacer(Modifier.width(AsterLayout.ControlSpacing)); Text("生成口令") }
                     if (revealGenerated) Text("请保存显示的口令", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                     AsterSwitchRow("我已保存口令", checked = acknowledged, enabled = !busy, onCheckedChange = { acknowledged = it })
                 }
-                if (exporting && target == null) {
-                    Button(onClick = { model.beginFileVaultPicker(); exportPicker.launch("aster-comic.astervault") }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Outlined.SaveAlt, null); Spacer(Modifier.width(AsterLayout.ControlSpacing)); Text("选择保存位置")
+                if (exporting) {
+                    Button(onClick = {
+                        model.beginFileVaultPicker()
+                        runCatching { exportPicker.launch("aster-comic.astervault") }.onFailure {
+                            model.endFileVaultPicker()
+                            model.showSnackbar("无法打开系统文件选择器")
+                        }
+                    }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Outlined.SaveAlt, null); Spacer(Modifier.width(AsterLayout.ControlSpacing)); Text(if (target == null) "选择保存位置" else "重新选择保存位置")
                     }
                 }
-                Button(enabled = !busy && password.isNotEmpty() && (!newPassword || (password.length >= 12 && password == confirmation && acknowledged)) &&
+                Button(enabled = !busy && password.isNotEmpty() && (!changing || currentPassword.isNotEmpty()) && (!newPassword || (password.length >= 12 && password == confirmation && acknowledged)) &&
                     (!exporting || target != null), modifier = Modifier.fillMaxWidth(), onClick = {
                     val chars = password.toCharArray()
                     password = ""; confirmation = ""; revealGenerated = false
                     when {
-                        exporting -> { model.exportFileVaultBook(section.substringAfter(':'), target!!, chars); target = null }
-                        restore -> { model.restoreFileVaultBook(target!!, chars); target = null; restore = false }
-                        changing -> { model.changeFileVaultPassword(currentPassword.toCharArray(), chars); currentPassword = ""; changing = false }
+                        exporting -> { model.exportFileVaultBook(section.substringAfter(':'), target!!, chars); acknowledged = false }
+                        restore -> { model.restoreFileVaultBook(target!!, chars) }
+                        changing -> { model.changeFileVaultPassword(currentPassword.toCharArray(), chars); currentPassword = ""; acknowledged = false }
                         else -> model.openFileVault(chars, creating)
                     }
                 }) { Icon(if (exporting) Icons.Outlined.SaveAlt else Icons.Outlined.LockOpen, null); Spacer(Modifier.width(AsterLayout.ControlSpacing));
@@ -114,7 +144,13 @@ fun FileVaultContent(state: AsterUiState, model: AsterViewModel, section: String
     } else {
         AsterSettingsGroup("保险库已解锁") {
             AsterSettingsRow("恢复加密文件", leadingIcon = Icons.Outlined.FileOpen, onClick = {
-                if (!busy) { model.beginFileVaultPicker(); restorePicker.launch(arrayOf("*/*")) }
+                if (!busy) {
+                    model.beginFileVaultPicker()
+                    runCatching { restorePicker.launch(arrayOf("*/*")) }.onFailure {
+                        model.endFileVaultPicker()
+                        model.showSnackbar("无法打开系统文件选择器")
+                    }
+                }
             })
             AsterGroupDivider()
             AsterSettingsRow("验证完整性", leadingIcon = Icons.Outlined.VerifiedUser, onClick = { if (!busy) model.verifyFileVault() })

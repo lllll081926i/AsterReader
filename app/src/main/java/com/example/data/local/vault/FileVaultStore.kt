@@ -1,8 +1,11 @@
 package com.example.data.local.vault
 
 import android.content.Context
+import android.os.Looper
 import android.os.SystemClock
 import android.util.AtomicFile
+import android.util.Base64
+import android.util.LruCache
 import com.asterreader.core.vault.VaultCryptography as Crypto
 import com.asterreader.core.vault.VaultPassword
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,6 +14,7 @@ import org.json.JSONObject
 import java.io.*
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /** 只在 IO 线程调用耗时操作。锁定通过会话代次立即撤销在途读取。 */
@@ -20,6 +24,7 @@ internal class FileVaultStore private constructor(
     private val root = File(context.noBackupFilesDir, "file-vault-v2")
     private val slot = AtomicFile(File(root, "device.slot"))
     private val guard = Any()
+    private val openGuard = Any()
     private val writes = Any()
     private val indexGuard = Any()
     @Volatile private var committedIndex: Set<String>? = null
@@ -30,6 +35,25 @@ internal class FileVaultStore private constructor(
     private val readers = mutableSetOf<Crypto.Reader>()
     private val mutableRecords = MutableStateFlow<Map<String, VaultRecord>>(emptyMap())
     val records = mutableRecords.asStateFlow()
+    private val coverBytesCache = object : LruCache<String, ByteArray>(6 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
+        override fun entryRemoved(evicted: Boolean, key: String, oldValue: ByteArray, newValue: ByteArray?) {
+            if (oldValue !== newValue) oldValue.fill(0)
+        }
+    }
+    private val closeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "vault-close").apply { isDaemon = true }
+    }
+    @Volatile private var onLockListener: (() -> Unit)? = null
+    @Volatile private var onCoverUpdatedListener: ((String) -> Unit)? = null
+    private val coverRevisions = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    fun setOnLockListener(listener: () -> Unit) { onLockListener = listener }
+    fun setOnCoverUpdatedListener(listener: (String) -> Unit) { onCoverUpdatedListener = listener }
+    fun coverRevision(id: String): Long = coverRevisions[id]?.get() ?: 0L
+    private fun notifyCoverUpdated(id: String) {
+        coverRevisions.computeIfAbsent(id) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
+        onCoverUpdatedListener?.invoke(id)
+    }
     val configured get() = slot.baseFile.exists() || File(root, "device.slot.bak").exists()
     val unlocked get() = synchronized(guard) { master != null }
     fun sessionToken(): Long = generation.get()
@@ -56,10 +80,49 @@ internal class FileVaultStore private constructor(
             mutableRecords.value = emptyMap()
             readers.toList().also { readers.clear() }
         }
-        closing.forEach { runCatching { it.close() } }
+        synchronized(coverBytesCache) { coverBytesCache.evictAll() }
+        onLockListener?.invoke()
+        if (closing.isNotEmpty()) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                closeExecutor.execute { closing.forEach { runCatching { it.close() } } }
+            } else {
+                closing.forEach { runCatching { it.close() } }
+            }
+        }
     }
 
-    fun open(password: CharArray, create: Boolean, checkActive: () -> Unit = {}) {
+    /** 按需解密受保护封面字节；锁库后受控缓存立即清零，不在 records 单例常驻几十 MB Base64。 */
+    fun readCoverBytes(id: String): ByteArray? = session { key, active ->
+        synchronized(coverBytesCache) {
+            coverBytesCache.get(id)?.let { return@session it.copyOf() }
+        }
+        val coverFile = File(root, "$id.vcover")
+        val decoded: ByteArray? = if (coverFile.isFile) {
+            Crypto.Reader(coverFile, key, checkActive = active).use { reader ->
+                require(reader.length <= 2L * 1024 * 1024)
+                reader.stream().use { it.readBytes() }
+            }
+        } else {
+            // 兼容旧版内联在 .vmeta 中的封面
+            val inline = records.value[id]?.cover.orEmpty().ifBlank {
+                val metaFile = File(root, "$id.vmeta")
+                if (!metaFile.isFile) "" else {
+                    val bytes = Crypto.Reader(metaFile, key, checkActive = active).use { it.stream().use(InputStream::readBytes) }
+                    try { VaultRecord.decode(bytes).cover } finally { bytes.fill(0) }
+                }
+            }
+            if (inline.isBlank()) null else Base64.decode(inline, Base64.NO_WRAP)
+        }
+        if (decoded != null && decoded.isNotEmpty()) {
+            active()
+            synchronized(coverBytesCache) {
+                if (unlocked) coverBytesCache.put(id, decoded.copyOf())
+            }
+        }
+        decoded
+    }
+
+    fun open(password: CharArray, create: Boolean, checkActive: () -> Unit = {}) = synchronized(openGuard) {
         val attempt = generation.get()
         check(root.isDirectory || root.mkdirs()) { "无法创建保险库目录" }
         refreshCommittedIds()
@@ -96,11 +159,22 @@ internal class FileVaultStore private constructor(
                     require(reader.length <= VaultRecord.MAX_METADATA)
                     reader.stream().use { it.readBytes() }
                 }
-                val record = try { VaultRecord.decode(bytes) } finally { bytes.fill(0) }
-                require(record.book.id == id && File(root, record.dataName).isFile) { "保险库目录损坏" }
-                Crypto.Reader(File(root, record.dataName), candidate).use { require(it.objectId.toString() + ".avd" == record.dataName) }
-                loaded[id] = record
+                val raw = try { VaultRecord.decode(bytes) } finally { bytes.fill(0) }
+                require(raw.book.id == id && File(root, raw.dataName).isFile) { "保险库目录损坏" }
+                Crypto.Reader(File(root, raw.dataName), candidate).use { require(it.objectId.toString() + ".avd" == raw.dataName) }
+                // 旧版内联封面自动迁出至独立 .vcover 加密文件，不再常驻内存 records
+                val normalized = if (raw.cover.isNotBlank() && !File(root, "$id.vcover").isFile) {
+                    val coverBytes = runCatching { Base64.decode(raw.cover, Base64.NO_WRAP) }.getOrNull()
+                    if (coverBytes != null && coverBytes.isNotEmpty()) {
+                        try { persistCover(id, coverBytes, candidate, checkActive) } finally { coverBytes.fill(0) }
+                    }
+                    raw.copy(cover = "")
+                } else raw.copy(cover = "")
+                loaded[id] = normalized
             }
+            var minNoteId = 0
+            loaded.values.forEach { rec -> rec.annotations.forEach { if (it.id < minNoteId) minNoteId = it.id } }
+            noteSequence.set(minNoteId - 1)
             synchronized(guard) {
                 checkActive(); check(attempt == generation.get()) { "操作已撤销" }
                 master?.fill(0); master = candidate.copyOf()
@@ -135,17 +209,40 @@ internal class FileVaultStore private constructor(
             val objectId = UUID.randomUUID()
             val dataName = "$objectId.avd"
             val staging = File(root, "$objectId.part")
+            val finalData = File(root, dataName)
             val check = { active(); valid() }
-            val digest = input().use { Crypto.write(staging, key, length, it, objectId, check) }
-            try { Crypto.verify(staging, key, digest, checkActive = check) } finally { digest.fill(0) }
-            check()
-            require(staging.renameTo(File(root, dataName))) { "无法提交加密文件" }
-            val saved = record.copy(dataName = dataName, book = record.book.copy(isVaultEncrypted = true,
-                isVaultProtected = true, filePath = "vault://${record.book.id}", coverUrl = "vault-cover://${record.book.id}",
-                altCoverUrl = "", repositoryId = "", repositoryName = "保险库", sourceStatus = "AVAILABLE", contentFingerprint = ""))
-            persist(saved, key, check)
-            publish(saved, check)
-            saved
+            var renamed = false
+            var metaCommitted = false
+            try {
+                val digest = input().use { Crypto.write(staging, key, length, it, objectId, check) }
+                try { Crypto.verify(staging, key, digest, checkActive = check) } finally { digest.fill(0) }
+                check()
+                require(staging.renameTo(finalData)) { "无法提交加密文件" }
+                renamed = true
+                if (record.cover.isNotBlank()) {
+                    val coverBytes = Base64.decode(record.cover, Base64.NO_WRAP)
+                    try {
+                        persistCover(record.book.id, coverBytes, key, check)
+                        synchronized(coverBytesCache) {
+                            if (unlocked) coverBytesCache.put(record.book.id, coverBytes.copyOf())
+                        }
+                    } finally { coverBytes.fill(0) }
+                }
+                val saved = record.copy(dataName = dataName, cover = "", book = record.book.copy(isVaultEncrypted = true,
+                    isVaultProtected = true, filePath = "vault://${record.book.id}", coverUrl = "vault-cover://${record.book.id}",
+                    altCoverUrl = "", repositoryId = "", repositoryName = "保险库", sourceStatus = "AVAILABLE", contentFingerprint = ""))
+                persist(saved, key, check) { metaCommitted = true }
+                publish(saved, check)
+                notifyCoverUpdated(record.book.id)
+                saved
+            } catch (failure: Throwable) {
+                if (!metaCommitted) {
+                    if (!renamed) staging.delete() else finalData.delete()
+                    File(root, "${record.book.id}.vcover").delete()
+                    synchronized(coverBytesCache) { coverBytesCache.remove(record.book.id) }
+                }
+                throw failure
+            }
         } }
 
     fun update(id: String, transform: (VaultRecord) -> VaultRecord) = synchronized(writes) {
@@ -153,14 +250,40 @@ internal class FileVaultStore private constructor(
             val current = records.value[id] ?: error("请先解锁文件保险库")
             val next = transform(current)
             require(next.book.id == id && next.dataName == current.dataName)
-            if (next != current) {
-                persist(next, key, active)
-                publish(next, active)
+            var coverChanged = false
+            val normalized = if (next.cover.isNotBlank()) {
+                val coverBytes = Base64.decode(next.cover, Base64.NO_WRAP)
+                try {
+                    persistCover(id, coverBytes, key, active)
+                    synchronized(coverBytesCache) {
+                        if (unlocked) coverBytesCache.put(id, coverBytes.copyOf())
+                    }
+                    coverChanged = true
+                } finally { coverBytes.fill(0) }
+                val nextRev = coverRevisions.computeIfAbsent(id) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
+                next.copy(cover = "", book = next.book.copy(coverUrl = "vault-cover://$id?v=$nextRev"))
+            } else next
+            if (normalized != current || coverChanged) {
+                persist(normalized, key, active)
+                publish(normalized, active)
+                if (coverChanged) onCoverUpdatedListener?.invoke(id)
             }
         }
     }
 
-    private fun persist(record: VaultRecord, key: ByteArray, active: () -> Unit) {
+    private fun persistCover(id: String, bytes: ByteArray, key: ByteArray, active: () -> Unit) {
+        val staged = File(root, "${UUID.randomUUID()}.cover-part")
+        try {
+            val digest = Crypto.write(staged, key, bytes.size.toLong(), bytes.inputStream(), checkActive = active)
+            try { Crypto.verify(staged, key, digest, checkActive = active) } finally { digest.fill(0) }
+            active()
+            java.nio.file.Files.move(staged.toPath(), File(root, "$id.vcover").toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            syncDirectory()
+        } finally { staged.delete() }
+    }
+
+    private fun persist(record: VaultRecord, key: ByteArray, active: () -> Unit, onCommitted: () -> Unit = {}) {
         val bytes = record.encode()
         require(bytes.size <= VaultRecord.MAX_METADATA)
         val staged = File(root, "${UUID.randomUUID()}.meta-part")
@@ -174,9 +297,10 @@ internal class FileVaultStore private constructor(
                 java.nio.file.Files.move(staged.toPath(), File(root, "${record.book.id}.vmeta").toPath(),
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 committedIndex = previous + record.book.id
+                onCommitted()
             }
             syncDirectory()
-        } finally { bytes.fill(0) }
+        } finally { bytes.fill(0); staged.delete() }
     }
 
     private fun publish(record: VaultRecord, active: () -> Unit) = synchronized(guard) {
@@ -198,7 +322,11 @@ internal class FileVaultStore private constructor(
 
     fun export(id: String, password: CharArray, destination: OutputStream, active: () -> Unit = {}) {
         val check = operationCheck(active)
-        val record = records.value[id] ?: error("请先解锁文件保险库")
+        val rawRecord = records.value[id] ?: error("请先解锁文件保险库")
+        val coverB64 = readCoverBytes(id)?.let { bytes ->
+            try { Base64.encodeToString(bytes, Base64.NO_WRAP) } finally { bytes.fill(0) }
+        }.orEmpty()
+        val record = rawRecord.copy(cover = coverB64)
         val metadata = record.encode()
         val exportKey = Crypto.randomKey()
         val objectFile = File(root, "${UUID.randomUUID()}.export-part")
@@ -260,9 +388,8 @@ internal class FileVaultStore private constructor(
         return { active(); check(isSessionValid(token)) { "保险库会话已撤销" } }.also { it() }
     }
     fun nextAnnotationId(): Int {
-        val occupied = records.value.values.flatMap { it.annotations }.map { it.id }.toSet()
         var next: Int
-        do { next = noteSequence.getAndDecrement() } while (next in occupied || next >= 0)
+        do { next = noteSequence.getAndDecrement() } while (next >= 0)
         return next
     }
 
@@ -276,9 +403,11 @@ internal class FileVaultStore private constructor(
     private val attempts = AtomicFile(File(root, "attempts.json"))
     @Synchronized private fun reserveAttempt() {
         val now = System.currentTimeMillis()
-        val previous = if (attempts.baseFile.exists()) JSONObject(attempts.openRead().use {
-            require(it.channel.size() <= 4096); it.readBytes().toString(Charsets.UTF_8)
-        }) else JSONObject()
+        val previous = if (attempts.baseFile.exists()) runCatching {
+            JSONObject(attempts.openRead().use {
+                require(it.channel.size() <= 4096); it.readBytes().toString(Charsets.UTF_8)
+            })
+        }.getOrElse { JSONObject() } else JSONObject()
         val until = previous.optLong("until", 0)
         val elapsed = SystemClock.elapsedRealtime()
         val sameBoot = previous.optInt("boot", -1) == bootCount()
@@ -315,10 +444,17 @@ internal class FileVaultStore private constructor(
 
     private fun atomic(file: AtomicFile, bytes: ByteArray) {
         val staging = File(root, "${UUID.randomUUID()}.atomic-part")
-        FileOutputStream(staging).use { output -> output.write(bytes); output.fd.sync() }
-        java.nio.file.Files.move(staging.toPath(), file.baseFile.toPath(),
-            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        syncDirectory()
+        try {
+            FileOutputStream(staging).use { output -> output.write(bytes); output.fd.sync() }
+            java.nio.file.Files.move(staging.toPath(), file.baseFile.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            syncDirectory()
+        } finally { staging.delete() }
+    }
+
+    /** 计算保险库密文总大小（字节），用于存储管理页展示。 */
+    fun totalStorageBytes(): Long = if (!root.isDirectory) 0L else {
+        root.listFiles()?.filter(File::isFile)?.sumOf(File::length) ?: 0L
     }
 
     companion object {

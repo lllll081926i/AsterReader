@@ -30,7 +30,17 @@ import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import com.asterreader.core.designsystem.AsterMotion
+import com.asterreader.core.designsystem.LocalAsterAnimatedVisibilityScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -186,7 +196,15 @@ private fun ReaderContent(
         viewModel.beginReadingSession(book.id)
         onDispose { viewModel.endReadingSession(book.id) }
     }
-    // 沉浸式全屏处理：进入阅读器时隐藏系统状态栏与导航栏，退出时恢复
+    // 沉浸式全屏处理：进入阅读器默认隐藏系统顶部状态栏与上下工具条；
+    // 点击画布中央同步唤出/隐藏工具栏与顶部状态栏；退出阅读器在退场第 0 帧提前恢复状态栏避免目标页下跳。
+    var showChrome by remember(book.id) { mutableStateOf(false) }
+    val showMiniStatusPill = uiState.readerShowStatusBar
+    val isExitingReader = LocalAsterAnimatedVisibilityScope.current?.transition?.targetState == EnterExitState.PostExit
+    // 冻结顶部安全区（状态栏与挖孔并集，不受当前显隐波动），消除顶栏滑入滑出二段跳动与挖孔双倍留白
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    val frozenTopInset = WindowInsets.statusBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+        .asPaddingValues().calculateTopPadding()
     DisposableEffect(Unit) {
         val activity = context as? android.app.Activity
         val window = activity?.window
@@ -194,10 +212,26 @@ private fun ReaderContent(
         insetsController?.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         insetsController?.hide(androidx.core.view.WindowInsetsCompat.Type.statusBars())
         insetsController?.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
-
         onDispose {
             insetsController?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+    LaunchedEffect(showChrome, isExitingReader) {
+        val activity = context as? android.app.Activity
+        val window = activity?.window ?: return@LaunchedEffect
+        val insetsController = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+        if (showChrome || isExitingReader) {
+            insetsController.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+        } else {
+            insetsController.hide(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+        }
+    }
+    LaunchedEffect(uiState.readerKeepScreenOn) {
+        val activity = context as? android.app.Activity
+        val window = activity?.window ?: return@LaunchedEffect
+        if (uiState.readerKeepScreenOn) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
     val annotations by remember(book.id) {
         viewModel.observeBookAnnotations(book.id)
@@ -253,13 +287,22 @@ private fun ReaderContent(
     }
     var currentChapterIndex by remember(book.id, chapters) { mutableIntStateOf(0) }
 
-    var showChrome by remember(book.id) { mutableStateOf(false) }
-    var showMiniStatusPill by remember { mutableStateOf(true) }
     var isAtEnd by remember(book.id) { mutableStateOf(false) }
+    var nextVolume by remember(book.id, book.series) { mutableStateOf<BookEntity?>(null) }
+    LaunchedEffect(book.id, book.series) {
+        nextVolume = if (book.series.isNotBlank()) viewModel.nextVolumeFor(book) else null
+    }
     var showModeSheet by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
+    var tocSheetTab by remember { mutableIntStateOf(0) }
+    var showNoteDialog by remember { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<com.example.data.local.AnnotationEntity?>(null) }
+    var noteDraftText by remember { mutableStateOf("") }
+    var noteDraftColor by remember { mutableStateOf("GREEN") }
+    var savingNote by remember { mutableStateOf(false) }
     var tabletSideDrawerOpen by remember(isExpandedTablet) { mutableStateOf(false) }
     var tabletSideTab by remember { mutableIntStateOf(0) }
+    val paperColor = AsterReaderPalette.paperColor(uiState.readerBgMode)
 
     val readerBrightness = uiState.readerBrightness
 
@@ -284,18 +327,31 @@ private fun ReaderContent(
     }
 
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(book.id) { focusRequester.requestFocus() }
+    // 关闭弹窗或工具栏后自动恢复根画布焦点，确保音量键翻页持续有效
+    LaunchedEffect(book.id, showChrome, showModeSheet, showTocSheet, showNoteDialog) {
+        if (!showModeSheet && !showTocSheet && !showNoteDialog) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .background(ComicPaper)
+            .background(paperColor)
             .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { event ->
                 val key = event.nativeKeyEvent
                 if (uiState.volumeKeyPageTurn && key.keyCode in setOf(android.view.KeyEvent.KEYCODE_VOLUME_UP, android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
                     if (key.action == android.view.KeyEvent.ACTION_UP) {
-                        currentPage = (currentPage + if (key.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1).coerceIn(1, totalPages)
+                        val delta = if (key.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1
+                        if (readerMode == ReaderLayoutMode.DUAL_PAGE) {
+                            val spreads = com.example.ui.components.ComicSpreads(totalPages, true, readerCover)
+                            val nextSpread = (spreads.indexOf(currentPage) + delta).coerceIn(0, spreads.count - 1)
+                            currentPage = spreads.firstPage(nextSpread)
+                        } else {
+                            currentPage = (currentPage + delta).coerceIn(1, totalPages)
+                        }
+                        seekSequence++
                     }
                     true
                 } else false
@@ -321,7 +377,7 @@ private fun ReaderContent(
                     { targetPage, top, bottom, pixels -> viewModel.renderPageRegion(book.id, targetPage, top, bottom, pixels) }
                 }
                 if (!stateLoaded) {
-                    Box(Modifier.fillMaxSize().background(ComicPaper))
+                    Box(Modifier.fillMaxSize().background(paperColor))
                 } else PublicationPageCanvas(
                     publicationId = book.id,
                     page = currentPage,
@@ -332,6 +388,7 @@ private fun ReaderContent(
                     coverSingle = readerCover,
                     rightToLeft = rtlOverride ?: (readerMode == ReaderLayoutMode.RTL_PAGER),
                     fitMode = readerFit,
+                    pageGapDp = uiState.readerPageGapDp,
                     preloadBefore = uiState.preloadBefore,
                     preloadAfter = uiState.preloadAfter,
                     initialScale = if (restored?.page == currentPage && initialPage == null) restored?.scale ?: 1f else 1f,
@@ -400,7 +457,7 @@ private fun ReaderContent(
                     AsterHeaderRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .displayCutoutPadding()
+                            .padding(top = frozenTopInset)
                             .heightIn(min = com.asterreader.core.designsystem.AsterLayout.HeaderHeight)
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -476,7 +533,7 @@ private fun ReaderContent(
 
                             if (isExpandedTablet) {
                                 IconButton(
-                                    onClick = { showModeSheet = true },
+                                    onClick = { tabletSideDrawerOpen = !tabletSideDrawerOpen },
                                     modifier = Modifier.asterHeaderAction().testTag("reader_tablet_drawer_toggle")
                                 ) {
                                     Icon(
@@ -600,47 +657,69 @@ private fun ReaderContent(
                             }
                         }
 
-                        Slider(
-                            value = sliderPreview ?: currentPage.toFloat(),
-                            onValueChange = { sliderPreview = it },
-                            onValueChangeFinished = {
-                                sliderPreview?.let {
-                                    currentPage = it.roundToInt().coerceIn(1, totalPages)
-                                    seekSequence++
-                                }
-                                sliderPreview = null
-                            },
-                            valueRange = 1f..totalPages.toFloat(),
-                            colors = SliderDefaults.colors(
-                                thumbColor = MaterialTheme.colorScheme.primary,
-                                activeTrackColor = MaterialTheme.colorScheme.primary,
-                                inactiveTrackColor = MaterialTheme.colorScheme.secondaryContainer
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(24.dp)
-                                .testTag("reader_progress_slider")
-                        )
+                        val isRtlSlider = (rtlOverride ?: (readerMode == ReaderLayoutMode.RTL_PAGER)) &&
+                            readerMode != ReaderLayoutMode.VERTICAL_SCROLL
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            androidx.compose.ui.platform.LocalLayoutDirection provides
+                                if (isRtlSlider) androidx.compose.ui.unit.LayoutDirection.Rtl
+                                else androidx.compose.ui.unit.LayoutDirection.Ltr
+                        ) {
+                            Slider(
+                                value = sliderPreview ?: currentPage.toFloat(),
+                                onValueChange = { sliderPreview = it },
+                                onValueChangeFinished = {
+                                    sliderPreview?.let {
+                                        currentPage = it.roundToInt().coerceIn(1, totalPages)
+                                        seekSequence++
+                                    }
+                                    sliderPreview = null
+                                },
+                                valueRange = 1f..totalPages.toFloat(),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = MaterialTheme.colorScheme.primary,
+                                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                                    inactiveTrackColor = MaterialTheme.colorScheme.secondaryContainer
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(24.dp)
+                                    .testTag("reader_progress_slider")
+                            )
+                        }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                        // 漫画控制区：将滚动方式直接合并进设置中，改名为“设置”
+                        // 漫画控制区：等宽 48dp 触控区，窄屏与大字体下绝不溢出裁切
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceEvenly
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             ReaderIslandButton(
                                 icon = Icons.AutoMirrored.Filled.FormatListBulleted,
                                 label = "目录",
-                                onClick = { showTocSheet = true }
+                                modifier = Modifier.weight(1f),
+                                onClick = { tocSheetTab = 0; showTocSheet = true }
                             )
 
                             ReaderIslandButton(
                                 icon = Icons.Outlined.Tune,
                                 label = "设置",
                                 isActive = showModeSheet,
+                                modifier = Modifier.weight(1f),
                                 onClick = { showModeSheet = true }
+                            )
+
+                            ReaderIslandButton(
+                                icon = Icons.Outlined.AutoStories,
+                                label = "笔记",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    editingNote = null
+                                    noteDraftText = ""
+                                    noteDraftColor = "GREEN"
+                                    showNoteDialog = true
+                                }
                             )
 
                             val isBookmarked = currentPage in bookmarkedPages
@@ -648,6 +727,7 @@ private fun ReaderContent(
                                 icon = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                                 label = "书签",
                                 isActive = isBookmarked,
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     viewModel.toggleBookmark(book.id, currentPage, activeChapterTitle)
                                 }
@@ -657,9 +737,54 @@ private fun ReaderContent(
                 }
             }
 
-            // Compact Non-intrusive Floating Status Bar at Bottom-Right Corner (完美垂直水平居中，无偏移)
+            // 末页自然浮现「继续阅读下一卷」卡片（进出场对称滑移）
             androidx.compose.animation.AnimatedVisibility(
-                visible = showMiniStatusPill,
+                visible = isAtEnd && nextVolume != null && !showChrome,
+                enter = if (LocalAsterReduceMotion.current) androidx.compose.animation.EnterTransition.None else slideInVertically(
+                    animationSpec = AsterMotion.intOffsetSpatialSpec,
+                    initialOffsetY = { it / 2 }
+                ) + fadeIn(AsterMotion.fastEffectsSpec),
+                exit = if (LocalAsterReduceMotion.current) androidx.compose.animation.ExitTransition.None else slideOutVertically(
+                    animationSpec = AsterMotion.intOffsetSpatialSpec,
+                    targetOffsetY = { it / 2 }
+                ) + fadeOut(AsterMotion.fastEffectsSpec),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                nextVolume?.let { next ->
+                    Surface(
+                        onClick = { viewModel.openNextVolume(book) },
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        shadowElevation = 8.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text("已读完本卷", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = "下一卷：${next.title}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(Icons.Default.SkipNext, contentDescription = "下一卷")
+                        }
+                    }
+                }
+            }
+
+            // 默认隐藏；仅在用户开启「常驻状态条」且底部工具岛收起时显示，彻底消除与底栏重叠
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showMiniStatusPill && !showChrome,
                 enter = if (LocalAsterReduceMotion.current) androidx.compose.animation.EnterTransition.None else fadeIn(AsterMotion.fastEffectsSpec),
                 exit = if (LocalAsterReduceMotion.current) androidx.compose.animation.ExitTransition.None else fadeOut(AsterMotion.fastEffectsSpec),
                 modifier = Modifier
@@ -693,21 +818,23 @@ private fun ReaderContent(
             }
         }
 
-        // Tablet Collapsible Right-Hand Supporting Drawer
+        // Tablet Collapsible Right-Hand Supporting Drawer（用 expandHorizontally 平滑让出画布，避免首帧突缩）
         AnimatedVisibility(
             visible = isExpandedTablet && tabletSideDrawerOpen,
-            enter = if (LocalAsterReduceMotion.current) androidx.compose.animation.EnterTransition.None else slideInHorizontally(
-                animationSpec = AsterMotion.intOffsetSpatialSpec,
-                initialOffsetX = { it }
+            enter = if (LocalAsterReduceMotion.current) androidx.compose.animation.EnterTransition.None else expandHorizontally(
+                animationSpec = AsterMotion.intSizeSpatialSpec,
+                expandFrom = Alignment.End
             ) + fadeIn(AsterMotion.fastEffectsSpec),
-            exit = if (LocalAsterReduceMotion.current) androidx.compose.animation.ExitTransition.None else slideOutHorizontally(
-                animationSpec = AsterMotion.intOffsetSpatialSpec,
-                targetOffsetX = { it }
+            exit = if (LocalAsterReduceMotion.current) androidx.compose.animation.ExitTransition.None else shrinkHorizontally(
+                animationSpec = AsterMotion.intSizeSpatialSpec,
+                shrinkTowards = Alignment.End
             ) + fadeOut(AsterMotion.fastEffectsSpec)
         ) {
             TabletReaderSidePanel(
                 chapters = chapters,
+                annotations = annotations,
                 currentChapterIndex = currentChapterIndex,
+                topInset = frozenTopInset,
                 uiState = uiState,
                 currentMode = readerMode, currentFit = readerFit, currentCover = readerCover,
                 selectedTab = tabletSideTab,
@@ -720,16 +847,22 @@ private fun ReaderContent(
                 onRightToLeft = { rtlOverride = it },
                 onReset = { modeOverride = null; fitOverride = null; coverOverride = null; rtlOverride = null },
                 showStatus = showMiniStatusPill,
-                onShowStatus = { showMiniStatusPill = it },
-                onToggleCoverOffset = {
-
-                    coverOverride = it
-                },
-
+                onShowStatus = viewModel::setReaderShowStatusBar,
+                onToggleCoverOffset = { coverOverride = it },
                 onSelectChapter = { idx, chapter ->
                     currentChapterIndex = idx
                     currentPage = chapter.startPage
                     seekSequence++
+                },
+                onJumpToPage = { p ->
+                    currentPage = p.coerceIn(1, totalPages)
+                    seekSequence++
+                },
+                onWriteNote = { existing ->
+                    editingNote = existing
+                    noteDraftText = existing?.noteText.orEmpty()
+                    noteDraftColor = existing?.colorName ?: "GREEN"
+                    showNoteDialog = true
                 }
             )
         }
@@ -767,10 +900,10 @@ private fun ReaderContent(
                             onFit = { fitOverride = it }, onCover = { coverOverride = it },
                             onRightToLeft = { rtlOverride = it },
                             onReset = { modeOverride = null; fitOverride = null; coverOverride = null; rtlOverride = null },
-                            showStatus = showMiniStatusPill, onShowStatus = { showMiniStatusPill = it }
+                            showStatus = showMiniStatusPill, onShowStatus = viewModel::setReaderShowStatusBar
                         )
                         if (isAtEnd && book.series.isNotBlank()) {
-                            TextButton(onClick = { viewModel.openNextVolume(book) }) { Text("下一卷") }
+                            TextButton(onClick = { showModeSheet = false; viewModel.openNextVolume(book) }) { Text("下一卷") }
                         }
                         Spacer(modifier = Modifier.height(14.dp))
                     }
@@ -779,7 +912,7 @@ private fun ReaderContent(
         }
     }
 
-    // TOC Bottom Sheet
+    // TOC & Bookmarks/Notes Bottom Sheet
     if (showTocSheet) {
         ModalBottomSheet(
             onDismissRequest = { showTocSheet = false },
@@ -788,59 +921,157 @@ private fun ReaderContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "目录",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                val tocListState = androidx.compose.foundation.lazy.rememberLazyListState(
-                    initialFirstVisibleItemIndex = (currentChapterIndex - 2).coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
-                )
-                LazyColumn(
-                    state = tocListState,
-                    modifier = Modifier.weight(1f, fill = false),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    itemsIndexed(chapters, key = { _, ch -> ch.id }) { index, ch ->
-                        val isCurrent = index == currentChapterIndex
-                        Surface(
-                            onClick = {
-                                currentChapterIndex = index
-                                currentPage = ch.startPage
-                                seekSequence++
-                                showTocSheet = false
-                            },
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (isCurrent) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                    Text(
+                        text = if (tocSheetTab == 0) "目录" else "书签与笔记 (${annotations.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (tocSheetTab == 1) {
+                        TextButton(onClick = {
+                            editingNote = null
+                            noteDraftText = ""
+                            noteDraftColor = "GREEN"
+                            showNoteDialog = true
+                        }) { Text("写笔记") }
+                    }
+                }
+                AsterSettingsChoice(
+                    options = listOf(
+                        AsterChoice("目录", Icons.AutoMirrored.Filled.FormatListBulleted),
+                        AsterChoice("书签与笔记", Icons.Default.Bookmark)
+                    ),
+                    selectedIndex = tocSheetTab,
+                    onSelect = { tocSheetTab = it }
+                )
+                if (tocSheetTab == 0) {
+                    val tocListState = androidx.compose.foundation.lazy.rememberLazyListState(
+                        initialFirstVisibleItemIndex = (currentChapterIndex - 2).coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+                    )
+                    LazyColumn(
+                        state = tocListState,
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(chapters, key = { _, ch -> ch.id }, contentType = { _, _ -> "toc_item" }) { index, ch ->
+                            val isCurrent = index == currentChapterIndex
+                            Surface(
+                                onClick = {
+                                    currentChapterIndex = index
+                                    currentPage = ch.startPage
+                                    seekSequence++
+                                    showTocSheet = false
+                                },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (isCurrent) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
                             ) {
-                                Text(
-                                    text = ch.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "第 ${ch.startPage} 页",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontFamily = RobotoMonoFontFamily,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = ch.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "第 ${ch.startPage} 页",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = RobotoMonoFontFamily,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (annotations.isEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("还没有书签或笔记", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = {
+                                editingNote = null
+                                noteDraftText = ""
+                                noteDraftColor = "GREEN"
+                                showNoteDialog = true
+                            }) { Text("为第 $currentPage 页写一条笔记") }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            itemsIndexed(annotations, key = { _, item -> item.id }, contentType = { _, _ -> "note_item" }) { _, item ->
+                                val tint = when (item.colorName) {
+                                    "YELLOW" -> com.asterreader.core.designsystem.AnnotationYellow
+                                    "BLUE" -> com.asterreader.core.designsystem.AnnotationBlue
+                                    "PINK" -> com.asterreader.core.designsystem.AnnotationPink
+                                    else -> com.asterreader.core.designsystem.AnnotationGreen
+                                }
+                                Surface(
+                                    onClick = {
+                                        currentPage = item.pageNumber.coerceIn(1, totalPages)
+                                        seekSequence++
+                                        showTocSheet = false
+                                    },
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(Modifier.padding(top = 5.dp).size(10.dp).clip(CircleShape).background(tint))
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text(
+                                                    text = "第 ${item.pageNumber} 页 · ${if (item.type == "BOOKMARK") "书签" else "笔记"}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                if (item.createdAtText.isNotBlank()) {
+                                                    Text(item.createdAtText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                }
+                                            }
+                                            if (item.noteText.isNotBlank()) {
+                                                Text(item.noteText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                                            } else if (item.quoteText.isNotBlank()) {
+                                                Text(item.quoteText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                        }
+                                        IconButton(onClick = {
+                                            editingNote = item
+                                            noteDraftText = item.noteText
+                                            noteDraftColor = item.colorName
+                                            showNoteDialog = true
+                                        }) {
+                                            Icon(Icons.Outlined.Edit, contentDescription = "编辑", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -850,6 +1081,108 @@ private fun ReaderContent(
         }
     }
 
+    if (showNoteDialog) {
+        val target = editingNote
+        val targetPage = target?.pageNumber ?: currentPage
+        val dismissNote: () -> Unit = {
+            if (!savingNote) {
+                showNoteDialog = false
+                editingNote = null
+                noteDraftText = ""
+            }
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = dismissNote,
+            title = { Text(if (target == null) "第 $targetPage 页笔记" else "编辑第 $targetPage 页笔记") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("标记色", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        listOf(
+                            "GREEN" to com.asterreader.core.designsystem.AnnotationGreen,
+                            "YELLOW" to com.asterreader.core.designsystem.AnnotationYellow,
+                            "BLUE" to com.asterreader.core.designsystem.AnnotationBlue,
+                            "PINK" to com.asterreader.core.designsystem.AnnotationPink
+                        ).forEach { (name, color) ->
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(color)
+                                    .border(
+                                        width = if (noteDraftColor == name) 2.5.dp else 1.dp,
+                                        color = if (noteDraftColor == name) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                                        shape = CircleShape
+                                    )
+                                    .clickable(enabled = !savingNote) { noteDraftColor = name }
+                            )
+                        }
+                    }
+                    androidx.compose.material3.OutlinedTextField(
+                        value = noteDraftText,
+                        onValueChange = { noteDraftText = it.take(2000) },
+                        label = { Text("写下此刻的想法") },
+                        enabled = !savingNote,
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !savingNote && (noteDraftText.isNotBlank() || target != null),
+                    onClick = {
+                        savingNote = true
+                        val trimmed = noteDraftText.trim()
+                        if (target != null) {
+                            viewModel.updateAnnotation(
+                                target.copy(
+                                    noteText = trimmed,
+                                    colorName = noteDraftColor,
+                                    type = if (trimmed.isBlank()) "BOOKMARK" else "NOTE"
+                                ),
+                                onSaved = {
+                                    savingNote = false
+                                    showNoteDialog = false
+                                    editingNote = null
+                                    noteDraftText = ""
+                                }
+                            )
+                        } else {
+                            viewModel.addAnnotation(
+                                bookId = book.id,
+                                chapterTitle = activeChapterTitle,
+                                pageNumber = currentPage,
+                                quoteText = "",
+                                noteText = trimmed,
+                                colorName = noteDraftColor,
+                                type = "NOTE",
+                                onSaved = {
+                                    savingNote = false
+                                    showNoteDialog = false
+                                    editingNote = null
+                                    noteDraftText = ""
+                                }
+                            )
+                        }
+                    }
+                ) { Text(if (savingNote) "保存中…" else "保存") }
+            },
+            dismissButton = {
+                Row {
+                    if (target != null) {
+                        TextButton(enabled = !savingNote, onClick = {
+                            viewModel.deleteAnnotation(target.id)
+                            dismissNote()
+                        }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                    }
+                    TextButton(enabled = !savingNote, onClick = dismissNote) { Text("取消") }
+                }
+            }
+        )
+    }
+
 }
 
 @Composable
@@ -857,43 +1190,48 @@ private fun ReaderIslandButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     isActive: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
-        shape = androidx.compose.foundation.shape.CircleShape,
-        color = if (isActive) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
+        shape = MaterialTheme.shapes.large,
+        color = if (isActive) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        modifier = modifier.heightIn(min = com.asterreader.core.designsystem.AsterLayout.TouchTarget)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        Column(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(17.dp)
+                modifier = Modifier.size(18.dp)
             )
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
                 color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
-                softWrap = false
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
 /**
- * 1. Continuous Webtoon Vertical Scroll Reader — Clean images with zero patch number overlays
+ * 平板右侧边栏：同步提供「设置 / 目录 / 笔记」三栏完整阅读工作流。
  */
 @Composable
 private fun TabletReaderSidePanel(
     chapters: List<ChapterEntity>,
+    annotations: List<com.example.data.local.AnnotationEntity>,
     currentChapterIndex: Int,
+    topInset: androidx.compose.ui.unit.Dp,
     uiState: AsterUiState,
     currentMode: ReaderLayoutMode,
     currentFit: String,
@@ -910,7 +1248,9 @@ private fun TabletReaderSidePanel(
     showStatus: Boolean,
     onShowStatus: (Boolean) -> Unit,
     onToggleCoverOffset: (Boolean) -> Unit,
-    onSelectChapter: (Int, ChapterEntity) -> Unit
+    onSelectChapter: (Int, ChapterEntity) -> Unit,
+    onJumpToPage: (Int) -> Unit,
+    onWriteNote: (com.example.data.local.AnnotationEntity?) -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -921,11 +1261,11 @@ private fun TabletReaderSidePanel(
             .fillMaxHeight()
             .testTag("tablet_reader_side_panel")
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
             AsterHeaderRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .statusBarsPadding()
+                    .padding(top = topInset)
                     .heightIn(min = com.asterreader.core.designsystem.AsterLayout.HeaderHeight)
                     .padding(horizontal = com.asterreader.core.designsystem.AsterLayout.PagePadding),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -941,7 +1281,7 @@ private fun TabletReaderSidePanel(
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "阅读设置",
+                        text = when (selectedTab) { 1 -> "目录"; 2 -> "书签与笔记"; else -> "阅读设置" },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -953,68 +1293,114 @@ private fun TabletReaderSidePanel(
                 }
             }
 
-            AsterSettingsChoice(listOf(AsterChoice("设置", Icons.Outlined.Tune),
-                AsterChoice("目录", Icons.AutoMirrored.Filled.FormatListBulleted)), selectedTab, onSelectTab,
-                Modifier.padding(horizontal = 16.dp))
+            AsterSettingsChoice(
+                listOf(
+                    AsterChoice("设置", Icons.Outlined.Tune),
+                    AsterChoice("目录", Icons.AutoMirrored.Filled.FormatListBulleted),
+                    AsterChoice("笔记", Icons.Default.Bookmark)
+                ),
+                selectedTab.coerceIn(0, 2),
+                onSelectTab,
+                Modifier.padding(horizontal = 16.dp),
+                compact = true
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (selectedTab == 0) {
-                Column(
+            when (selectedTab) {
+                0 -> Column(
                     modifier = Modifier
                         .weight(1f)
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-
                     ReaderSettingsContent(uiState, viewModel, currentMode, currentFit, currentCover, rightToLeft,
                         onSelectLayoutMode, onSelectFit, onToggleCoverOffset, onRightToLeft, onReset,
                         showStatus, onShowStatus)
                 }
-            } else {
-                val sideTocState = androidx.compose.foundation.lazy.rememberLazyListState(
-                    initialFirstVisibleItemIndex = (currentChapterIndex - 2).coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
-                )
-                LazyColumn(
-                    state = sideTocState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    itemsIndexed(chapters, key = { _, ch -> ch.id }) { idx, ch ->
-                        val active = idx == currentChapterIndex
-                        Surface(
-                            onClick = { onSelectChapter(idx, ch) },
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                1 -> {
+                    val sideTocState = androidx.compose.foundation.lazy.rememberLazyListState(
+                        initialFirstVisibleItemIndex = (currentChapterIndex - 2).coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+                    )
+                    LazyColumn(
+                        state = sideTocState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        itemsIndexed(chapters, key = { _, ch -> ch.id }, contentType = { _, _ -> "side_toc" }) { idx, ch ->
+                            val active = idx == currentChapterIndex
+                            Surface(
+                                onClick = { onSelectChapter(idx, ch) },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
                             ) {
-                                Text(
-                                    text = ch.title,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "第 ${ch.startPage} 页",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = RobotoMonoFontFamily,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = ch.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "第 ${ch.startPage} 页",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = RobotoMonoFontFamily,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> Column(
+                    modifier = Modifier.weight(1f).padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(onClick = { onWriteNote(null) }) { Text("为当前页写笔记") }
+                    if (annotations.isEmpty()) {
+                        Text("还没有书签或笔记", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(annotations, key = { _, item -> item.id }, contentType = { _, _ -> "side_note" }) { _, item ->
+                                Surface(
+                                    onClick = { onJumpToPage(item.pageNumber) },
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text("第 ${item.pageNumber} 页", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                            if (item.noteText.isNotBlank()) {
+                                                Text(item.noteText, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        IconButton(onClick = { onWriteNote(item) }) {
+                                            Icon(Icons.Outlined.Edit, contentDescription = "编辑", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

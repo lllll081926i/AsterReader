@@ -97,7 +97,7 @@ fun HiddenBooksScreen(
                     title = "没有已隐藏的作品",
                     description = "在作品详情里选择「隐藏作品」，它就会移到这里。",
                     compact = true,
-                    actionLabel = "返回书库",
+                    actionLabel = "返回",
                     onAction = onBack,
                     showActionIcon = false
                 )
@@ -112,7 +112,7 @@ fun HiddenBooksScreen(
                     .fillMaxSize()
                     .navigationBarsPadding()
             ) {
-                items(books, key = { it.id }) { book ->
+                items(books, key = { it.id }, contentType = { "hidden_book" }) { book ->
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = asterColors.surfaceContainerLow,
@@ -127,7 +127,7 @@ fun HiddenBooksScreen(
                                     .fillMaxWidth()
                                     .aspectRatio(0.72f)
                                     .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
-                                    .asterCardInteraction(onClick = { viewModel.openBookReader(book.id) })
+                                    .asterCardInteraction(onClick = { viewModel.openBookDetail(book.id) })
                             )
                             Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp)) {
                                 Text(
@@ -153,25 +153,22 @@ fun HiddenBooksScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp))
-                                    .asterCardInteraction(onClick = { pendingUnhide = book })
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Visibility,
-                                    contentDescription = null,
-                                    tint = colorScheme.primary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Text(
-                                    text = "取消隐藏",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = colorScheme.primary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                                TextButton(
+                                    onClick = { viewModel.openBookReader(book.id) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("阅读", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                                }
+                                TextButton(
+                                    onClick = { pendingUnhide = book },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("恢复显示", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -189,10 +186,10 @@ fun HiddenBooksScreen(
                 TextButton(onClick = {
                     viewModel.setBookHidden(book.id, false)
                     pendingUnhide = null
-                }) { Text("取消隐藏") }
+                }) { Text("确认取消隐藏") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingUnhide = null }) { Text("取消") }
+                TextButton(onClick = { pendingUnhide = null }) { Text("保持隐藏") }
             }
         )
     }

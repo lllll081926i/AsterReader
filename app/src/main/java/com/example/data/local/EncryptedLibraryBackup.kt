@@ -33,7 +33,10 @@ object EncryptedLibraryBackup {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
             cipher.updateAAD(header)
-            header + cipher.doFinal(plaintext)
+            val output = ByteArray(HEADER_SIZE + cipher.getOutputSize(plaintext.size))
+            System.arraycopy(header, 0, output, 0, HEADER_SIZE)
+            val written = cipher.doFinal(plaintext, 0, plaintext.size, output, HEADER_SIZE)
+            if (written + HEADER_SIZE == output.size) output else output.copyOf(HEADER_SIZE + written)
         } finally { key.fill(0) }
     }
 

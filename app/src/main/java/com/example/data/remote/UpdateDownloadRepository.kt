@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -18,49 +20,66 @@ data class UpdateDownloadState(
     val downloading: Boolean = false,
     val progress: Float? = null,
     val ready: Boolean = false,
-    val message: String? = null
+    val message: String? = null,
+    val downloadId: Long? = null
 )
 
 /** 系统负责后台下载，应用只保存下载任务标识和安装包元数据。 */
 class UpdateDownloadRepository(private val context: Context) {
     private val preferences = context.getSharedPreferences("app_update_download", Context.MODE_PRIVATE)
     private val manager = context.getSystemService(DownloadManager::class.java)
-    private var verifiedFile: Triple<String, Long, Long>? = null
-    private var verifiedPackage = false
+    private val mutex = Mutex()
+    @Volatile private var verifiedFile: Triple<String, Long, Long>? = null
+    @Volatile private var verifiedPackage = false
 
     suspend fun start(asset: UpdateAsset): UpdateDownloadState = withContext(Dispatchers.IO) {
-        val existing = refresh()
-        if (existing.downloading || existing.ready) return@withContext existing
-        cancel()
-        val filename = "updates/${UUID.randomUUID()}.apk"
-        val request = DownloadManager.Request(Uri.parse(asset.url))
-            .setTitle("Aster Reader ${asset.version}")
-            .setDescription("正在下载安装包")
-            .setMimeType("application/vnd.android.package-archive")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, filename)
-        val id = manager.enqueue(request)
-        val record = JSONObject().put("id", id).put("file", filename)
-            .put("version", asset.version).put("name", asset.name).put("url", asset.url).put("size", asset.size)
-        if (!preferences.edit().putString("record", record.toString()).commit()) {
-            manager.remove(id)
-            error("无法保存下载任务")
+        require(asset.size > 0 && asset.url.startsWith("https://github.com/lllll081926i/AsterReader/releases/download/")) {
+            "无效的更新包下载地址"
         }
-        UpdateDownloadState(asset = asset, downloading = true, message = "正在下载")
+        mutex.withLock {
+            val existing = refreshLocked()
+            val sameAsset = existing.asset?.version == asset.version &&
+                existing.asset.url == asset.url && existing.asset.size == asset.size
+            if (sameAsset && (existing.downloading || existing.ready)) return@withContext existing
+            cancelLocked()
+            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "updates").mkdirs() }
+            val filename = "updates/${UUID.randomUUID()}.apk"
+            val request = DownloadManager.Request(Uri.parse(asset.url))
+                .setTitle("Aster Reader ${asset.version}")
+                .setDescription("正在下载安装包")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, filename)
+            val id = manager.enqueue(request)
+            val record = JSONObject().put("id", id).put("file", filename)
+                .put("version", asset.version).put("name", asset.name).put("url", asset.url).put("size", asset.size)
+            if (!preferences.edit().putString("record", record.toString()).commit()) {
+                runCatching { manager.remove(id) }
+                error("无法保存下载任务")
+            }
+            UpdateDownloadState(asset = asset, downloading = true, message = "正在下载", downloadId = id)
+        }
     }
 
     suspend fun refresh(): UpdateDownloadState = withContext(Dispatchers.IO) {
-        val record = record() ?: return@withContext UpdateDownloadState()
+        mutex.withLock { refreshLocked() }
+    }
+
+    private fun refreshLocked(): UpdateDownloadState {
+        val record = record() ?: return UpdateDownloadState()
         val installedDownload = preferences.getLong("verified_version_code", 0)
         if (installedDownload > 0 && installedDownload <= installedVersionCode()) {
-            cancel()
-            return@withContext UpdateDownloadState()
+            cancelLocked()
+            return UpdateDownloadState()
         }
         val asset = asset(record)
-        manager.query(DownloadManager.Query().setFilterById(record.getLong("id")))?.use { cursor ->
-            if (!cursor.moveToFirst()) return@withContext UpdateDownloadState(asset = asset, message = "下载任务已失效，请重新下载")
+        val taskId = record.getLong("id")
+        return manager.query(DownloadManager.Query().setFilterById(taskId))?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use UpdateDownloadState(asset = asset, message = "下载任务已失效，请重新下载")
             fun number(column: String) = cursor.getLong(cursor.getColumnIndexOrThrow(column))
             val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+            val reasonIdx = cursor.getColumnIndex(DownloadManager.COLUMN_REASON)
+            val reason = if (reasonIdx >= 0) cursor.getInt(reasonIdx) else 0
             when (status) {
                 DownloadManager.STATUS_SUCCESSFUL -> {
                     val file = downloadFile(record)
@@ -69,45 +88,81 @@ class UpdateDownloadRepository(private val context: Context) {
                         verifiedPackage = validPackage(file, asset.size)
                         verifiedFile = stamp
                     }
-                    if (!verifiedPackage) return@withContext UpdateDownloadState(asset = asset, message = "安装包校验失败，请重新下载")
-                    UpdateDownloadState(asset = asset, ready = true, message = "下载完成，可以安装")
+                    if (!verifiedPackage) return@use UpdateDownloadState(asset = asset, message = "安装包校验失败，请重新下载")
+                    UpdateDownloadState(asset = asset, ready = true, message = "下载完成，可以安装", downloadId = taskId)
                 }
-                DownloadManager.STATUS_FAILED -> UpdateDownloadState(asset = asset, message = "下载失败，请重试")
+                DownloadManager.STATUS_FAILED -> UpdateDownloadState(asset = asset, message = failureMessage(reason))
                 else -> {
                     val total = number(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
                     val done = number(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
                     UpdateDownloadState(asset = asset, downloading = true,
                         progress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null,
                         message = if (status == DownloadManager.STATUS_PAUSED)
-                            "下载已暂停，等待网络恢复" else "正在下载")
+                            pauseMessage(reason) else "正在下载",
+                        downloadId = taskId)
                 }
             }
         } ?: UpdateDownloadState(asset = asset, message = "无法读取下载任务，请重试")
     }
 
     suspend fun cancel() = withContext(Dispatchers.IO) {
-        record()?.let { manager.remove(it.getLong("id")) }
+        mutex.withLock { cancelLocked() }
+    }
+
+    private fun cancelLocked() {
+        record()?.let {
+            runCatching { manager.remove(it.getLong("id")) }
+            runCatching { downloadFile(it).delete() }
+        }
+        context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { root ->
+            File(root, "updates").listFiles()?.filter { it.isFile && it.name.endsWith(".apk") }?.forEach { it.delete() }
+        }
         preferences.edit().remove("record").remove("verified_version_code").commit()
         verifiedFile = null
         verifiedPackage = false
-        Unit
+    }
+
+    private fun failureMessage(reason: Int): String = when (reason) {
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "下载失败：存储空间不足"
+        DownloadManager.ERROR_HTTP_DATA_ERROR, DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "下载失败：网络传输异常，请重试"
+        DownloadManager.ERROR_CANNOT_RESUME -> "下载失败：无法继续下载，请重试"
+        else -> "下载失败，请重试"
+    }
+
+    private fun pauseMessage(reason: Int): String = when (reason) {
+        DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "下载已暂停，等待网络连接"
+        DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "下载已暂停，等待 Wi-Fi 网络"
+        else -> "下载已暂停，等待网络恢复"
     }
 
     fun canInstall(): Boolean = context.packageManager.canRequestPackageInstalls()
 
     suspend fun installationIntent(): Intent = withContext(Dispatchers.IO) {
-        check(refresh().ready)
-        if (!canInstall()) {
-            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
-        } else {
-            val uri = requireNotNull(manager.getUriForDownloadedFile(requireNotNull(record()).getLong("id")))
-            require(uri.scheme == "content")
-            Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        mutex.withLock {
+            check(refreshLocked().ready)
+            if (!canInstall()) {
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+            } else {
+                val uri = requireNotNull(manager.getUriForDownloadedFile(requireNotNull(record()).getLong("id")))
+                require(uri.scheme == "content")
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
     }
 
-    private fun record(): JSONObject? = preferences.getString("record", null)?.let(::JSONObject)
+    private fun record(): JSONObject? {
+        val raw = preferences.getString("record", null) ?: return null
+        return runCatching {
+            JSONObject(raw).also {
+                it.getLong("id"); it.getString("file"); it.getString("version")
+                it.getString("name"); it.getString("url"); it.getLong("size")
+            }
+        }.getOrElse {
+            preferences.edit().remove("record").remove("verified_version_code").commit()
+            null
+        }
+    }
     private fun asset(record: JSONObject) = UpdateAsset(record.getString("version"), record.getString("name"),
         record.getString("url"), record.getLong("size"))
     private fun downloadFile(record: JSONObject): File {

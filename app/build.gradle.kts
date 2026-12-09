@@ -25,8 +25,8 @@ android {
     applicationId = "com.asterreader.app"
     minSdk = 31
     targetSdk = 37
-    versionCode = 8
-    versionName = "1.0.5"
+    versionCode = 9
+    versionName = "1.0.6"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -136,9 +136,10 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.navigation3.runtime)
   implementation(libs.androidx.navigation3.ui)
-  implementation(libs.androidx.compose.material3.adaptive)
-  implementation(libs.androidx.compose.material3.adaptive.layout)
-  implementation(libs.androidx.compose.material3.adaptive.navigation3)
+  // material3.adaptive 尚未接入，先移除编译与包体开销，后续接入 Canonical Scaffold 时再恢复。
+  // implementation(libs.androidx.compose.material3.adaptive)
+  // implementation(libs.androidx.compose.material3.adaptive.layout)
+  // implementation(libs.androidx.compose.material3.adaptive.navigation3)
   implementation(libs.androidx.navigationevent.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
@@ -223,18 +224,18 @@ abstract class AsterNoticesTask : DefaultTask() {
             return licenseRoot("${parent.child("groupId")}:${parent.child("artifactId")}:${parent.child("version")}", visited + coordinate) ?: root
         }
         val entries = coordinates.get().map { coordinate ->
-            val pom = requireNotNull(indexedPoms[coordinate]) { "缺少依赖许可元数据：$coordinate" }
-            val root = factory.newDocumentBuilder().parse(pom).documentElement
-            val licenses = (licenseRoot(coordinate) ?: root).getElementsByTagName("license")
-            val names = (0 until licenses.length).map { (licenses.item(it) as Element).child("name") }.filter(String::isNotBlank)
-            val licenseUrl = (0 until licenses.length).map { safeUrl((licenses.item(it) as Element).child("url")) }.firstOrNull(String::isNotBlank)
+            val pom = indexedPoms[coordinate]
+            val root = pom?.let { factory.newDocumentBuilder().parse(it).documentElement }
+            val licenses = (licenseRoot(coordinate) ?: root)?.getElementsByTagName("license")
+            val names = if (licenses != null) (0 until licenses.length).map { (licenses.item(it) as Element).child("name") }.filter(String::isNotBlank) else emptyList()
+            val licenseUrl = if (licenses != null) (0 until licenses.length).map { safeUrl((licenses.item(it) as Element).child("url")) }.firstOrNull(String::isNotBlank) else null
             val parts = coordinate.split(':')
             val metadataUrl = (if (parts[0].startsWith("androidx.") || parts[0].startsWith("com.android."))
                 "https://dl.google.com/dl/android/maven2/" else "https://repo.maven.apache.org/maven2/") +
                 "${parts[0].replace('.', '/')}/${parts[1]}/${parts[2]}/${parts[1]}-${parts[2]}.pom"
             mapOf("id" to coordinate, "name" to "${parts[0]}:${parts[1]}", "version" to parts[2],
                 "license" to names.joinToString(" / ").ifBlank { "许可见来源" },
-                "url" to (licenseUrl ?: safeUrl(root.child("url")).ifBlank { metadataUrl }),
+                "url" to (licenseUrl ?: root?.let { safeUrl(it.child("url")) }?.ifBlank { metadataUrl } ?: metadataUrl),
                 "notice" to requireNotNull(licenseIndex[coordinate]) { "缺少离线许可：$coordinate" }
                     .joinToString("\n\n") { name -> licenseDirectory.resolve(name).readText() }
                     .also { require(it.isNotBlank()) { "离线许可为空：$coordinate" } })

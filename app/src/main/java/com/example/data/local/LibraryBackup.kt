@@ -126,8 +126,9 @@ object LibraryBackup {
                 )
             }
         })
+        val repoIds = books.mapNotNull { it.repositoryId.takeIf(String::isNotBlank) }.toHashSet()
         root.put("repositories", JSONArray().also { array ->
-            dao.getAllRepositories().filter { repo -> books.any { it.repositoryId == repo.id } }.forEach { repo ->
+            dao.getAllRepositories().filter { it.id in repoIds }.forEach { repo ->
                 array.put(
                     JSONObject().put("id", repo.id).put("name", repo.name)
                         .put("pathUri", repo.pathUri).put("storageType", repo.storageType)
@@ -145,9 +146,10 @@ object LibraryBackup {
                 }
             }
         })
-        val bytes = root.toString(2).toByteArray(Charsets.UTF_8)
+        val bytes = root.toString().toByteArray(Charsets.UTF_8)
         require(bytes.size <= MAX_BYTES) { "书库备份超过 16 MB 上限" }
-        output.use { it.write(bytes) }
+        output.write(bytes)
+        output.flush()
     }
 
     suspend fun import(dao: AsterDao, input: InputStream): ImportResult = withContext(Dispatchers.IO) {
@@ -182,6 +184,7 @@ object LibraryBackup {
                 // 已有作品：只恢复用户产生的状态，保留本机的封面与来源 URI
                 restoredBooks.add(
                     current.copy(
+                        author = item.optString("author", current.author),
                         currentPage = item.optInt("currentPage", current.currentPage),
                         progressPercent = item.optInt("progressPercent", current.progressPercent),
                         currentChapterTitle = item.optString("currentChapterTitle", current.currentChapterTitle),
@@ -206,8 +209,8 @@ object LibraryBackup {
                         format = item.optString("format", "CBZ"),
                         coverUrl = "",
                         altCoverUrl = "",
-                        currentPage = item.optInt("currentPage", 1),
-                        totalPages = item.optInt("totalPages", 1).coerceAtLeast(1),
+                        currentPage = item.optInt("currentPage", 1).coerceAtLeast(1),
+                        totalPages = item.optInt("totalPages", 0).coerceAtLeast(0),
                         progressPercent = item.optInt("progressPercent", 0),
                         currentChapterTitle = item.optString("currentChapterTitle", ""),
                         statusBadge = item.optString("statusBadge", "未读"),
@@ -318,9 +321,10 @@ object LibraryBackup {
         val pageCounts = (0 until books.length()).associate { index ->
             val book = books.getJSONObject(index)
             val total = book.getInt("totalPages")
-            require(total in 1..100_000 && book.optInt("currentPage", 1) in 1..total &&
+            val maxPage = total.coerceAtLeast(1)
+            require(total in 0..100_000 && book.optInt("currentPage", 1) in 1..maxPage &&
                 book.optInt("progressPercent") in 0..100) { "作品页码或进度无效" }
-            book.getString("id") to total
+            book.getString("id") to maxPage
         }
         for (key in listOf("books", "shelves", "annotations", "readerStates", "chapters", "repositories", "comicPages")) {
             val array = root.optJSONArray(key) ?: continue
@@ -338,7 +342,7 @@ object LibraryBackup {
                     require(item.optInt(pageField, 1) in 1..total) { "备份页码无效" }
                     if (key == "readerStates") {
                         for ((field, range) in listOf("offsetFraction" to 0.0..1.0, "scale" to 1.0..4.0,
-                            "panX" to -1.0..1.0, "panY" to -1.0..1.0)) {
+                            "panX" to -1.5..1.5, "panY" to -1.5..1.5)) {
                             val value = item.optDouble(field, if (field == "scale") 1.0 else 0.0)
                             require(value.isFinite() && value in range) { "阅读视口无效" }
                         }

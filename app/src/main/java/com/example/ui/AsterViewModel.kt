@@ -110,6 +110,7 @@ sealed interface SubScreen {
     data object Onboarding : SubScreen
 }
 
+@androidx.compose.runtime.Immutable
 data class AsterUiState(
     val currentTab: MainNavDestination = MainNavDestination.LIBRARY,
     val subScreenStack: List<SubScreen> = emptyList(),
@@ -162,6 +163,10 @@ data class AsterUiState(
     val preloadBefore: Int = 3,
     val preloadAfter: Int = 6,
     val readerBrightness: Float = 0.95f,
+    val readerShowStatusBar: Boolean = false,
+    val readerPageGapDp: Int = 0,
+    val readerBgMode: Int = 0,
+    val readerKeepScreenOn: Boolean = false,
 
     // 扫描与来源
     val isScanning: Boolean = false,
@@ -262,7 +267,11 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelUpdateDownload() {
         if (updateOperation?.isActive == true) return
         updateOperation = viewModelScope.launch {
-            try { updateDownloads.cancel(); _updateDownload.value = com.example.data.remote.UpdateDownloadState() }
+            try {
+                updateDownloads.cancel()
+                _updateDownload.value = com.example.data.remote.UpdateDownloadState()
+                if (_updateCheck.value.asset == null) _showUpdate.value = false
+            }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (_: Exception) { showSnackbar("无法取消下载，请重试") }
         }
@@ -432,12 +441,12 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { state -> if (state.isAppLockedNow) flowOf(0) else repository.observeHiddenCount() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(1000, 0), 0)
 
-    /** 已隐藏作品：只在通过验证后提供，未解锁时为空，避免绕过入口。 */
+    /** 已隐藏作品：仅包含 L1 隐藏书（排除文件保险库密文壳），未解锁时为空。 */
     val hiddenBooks: StateFlow<List<BookEntity>> = uiState
         .distinctUntilChangedBy { it.isAppLockedNow to it.isVaultUnlocked }
         .flatMapLatest { state ->
             if (state.isAppLockedNow || !state.isVaultUnlocked) flowOf(emptyList())
-            else repository.observeAllBooks().map { books -> books.filter { it.isVaultProtected } }
+            else repository.observeAllBooks().map { books -> books.filter { it.isVaultProtected && !it.isVaultEncrypted } }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(1000, 0), emptyList())
 
@@ -448,10 +457,11 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
                     state.activeSubScreen !is SubScreen.Reader && state.activeSubScreen !is SubScreen.PublicationDetail
             }.distinctUntilChanged()
             combine(allBooks, coverRevision, backgroundAllowed) { books, revision, allowed ->
-                if (!allowed) null else revision to books.sortedBy { it.id }.map { book ->
-                    listOf(book.id, book.filePath, book.sizeBytes.toString(), book.sourceModifiedAt.toString(),
-                        book.contentFingerprint, book.coverPage.toString(), book.sourceStatus, book.isVaultProtected.toString())
-                }
+                if (!allowed) null else revision to books.mapNotNull { book ->
+                    if (book.isVaultProtected || book.isVaultEncrypted || book.sourceStatus != "AVAILABLE") null
+                    else if (book.coverUrl.isNotBlank() && java.io.File(book.coverUrl.removePrefix("file://")).isFile) null
+                    else "${book.id}:${book.coverPage}:${book.sourceModifiedAt}"
+                }.sorted()
             }.filterNotNull().distinctUntilChanged().flowOn(Dispatchers.Default).conflate().collect {
                 suspend fun awaitBackgroundSlot() {
                     uiState.first { state -> state.settingsLoaded && !state.isAppLockedNow && !state.isScanning &&
@@ -493,8 +503,9 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
                     state.shelvesViewMode, state.showRecentReading, state.showReadingStats, state.showStatsTab, state.readerLayoutMode,
                     state.autoLockPolicyLabel, state.lockOnScreenOff, state.flagSecureEnabled,
                     state.hideRecentsPreview, state.volumeKeyPageTurn, state.smartSpreadStitch,
-                    state.fitModeLabel, state.preloadBefore, state.preloadAfter, state.readerBrightness, state.pinHash,
-                    state.biometricUnlockEnabled, state.recentSearches)
+                    state.fitModeLabel, state.preloadBefore, state.preloadAfter, state.readerBrightness,
+                    state.readerShowStatusBar, state.readerPageGapDp, state.readerBgMode, state.readerKeepScreenOn,
+                    state.pinHash, state.biometricUnlockEnabled, state.recentSearches)
             }.debounce(200).collect {
                 try { preferences.save(it) }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -827,15 +838,27 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openHiddenBooks() {
+        if (!_uiState.value.hasCustomPin && !canUseBiometrics()) {
+            _uiState.update { it.copy(requestPinSetup = true) }
+            pushSubScreen(SubScreen.PrivacySecuritySettings)
+            showSnackbar("请先设置 PIN 再查看隐藏作品")
+            return
+        }
         requestVaultUnlock { pushSubScreen(SubScreen.HiddenBooks) }
     }
 
-    fun openSearch(openFilterInitially: Boolean = false, initialQuery: String? = null, initialScope: String = "全部") {        _uiState.update { state ->
+    private fun canUseBiometrics(): Boolean =
+        _uiState.value.biometricUnlockEnabled &&
+            com.example.data.local.SystemBiometrics.availability(appContext) == com.example.data.local.SystemBiometrics.Availability.READY
+
+    fun openSearch(openFilterInitially: Boolean = false, initialQuery: String? = null, initialScope: String = "全部") {
+        _uiState.update { state ->
             state.copy(
                 searchQuery = initialQuery ?: state.searchQuery,
                 subScreenStack = state.subScreenStack + SubScreen.Search(openFilterInitially, initialScope)
             )
         }
+        recordNavSession()
     }
 
     // ========================================================================
@@ -963,7 +986,7 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
             pinFailures++
             if (pinFailures >= MAX_PIN_ATTEMPTS) {
                 pinFailures = 0
-                val tier = pinAttempts.getInt("tier", 0).coerceIn(0, 7)
+                val tier = withContext(Dispatchers.IO) { pinAttempts.getInt("tier", 0) }.coerceIn(0, 7)
                 val delay = minOf(3_600_000L, PIN_LOCKOUT_MS shl tier)
                 withContext(Dispatchers.IO) { pinAttempts.edit().putInt("tier", tier + 1).commit() }
                 _uiState.update { it.copy(pinLockedUntilMs = System.currentTimeMillis() + delay) }
@@ -1457,31 +1480,48 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
         newSeries: String,
         newSynopsis: String,
         newTagsCsv: String,
-        onSaved: () -> Unit = {}
+        onSaved: () -> Unit = {},
+        onFinished: (Boolean) -> Unit = { if (it) onSaved() }
     ) {
         viewModelScope.launch(operationErrors) {
-            repository.updateMetadata(bookId, newTitle.trim(), newAuthor.trim(), newSeries.trim(),
-                newSynopsis.trim(), newTagsCsv.split(',', '，').map(String::trim).filter(String::isNotBlank).distinct().joinToString(","))
-            showSnackbar("已保存")
-            onSaved()
-        }
-    }
-
-    fun setCoverPage(bookId: String, page: Int, onSaved: () -> Unit = {}) {
-        viewModelScope.launch(operationErrors) {
-            if (repository.setCoverPage(bookId, page)) {
-                showSnackbar("封面已更新为第 $page 页")
-                onSaved()
+            var ok = false
+            try {
+                repository.updateMetadata(bookId, newTitle.trim(), newAuthor.trim(), newSeries.trim(),
+                    newSynopsis.trim(), newTagsCsv.split(',', '，').map(String::trim).filter(String::isNotBlank).distinct().joinToString(","))
+                showSnackbar("已保存")
+                ok = true
+            } finally {
+                onFinished(ok)
             }
-            else showSnackbar("无法从第 $page 页生成封面")
         }
     }
 
-    fun moveSeriesOrder(bookId: String, series: String, order: Int, onSaved: () -> Unit = {}) {
+    fun setCoverPage(bookId: String, page: Int, onSaved: () -> Unit = {}, onFinished: (Boolean) -> Unit = { if (it) onSaved() }) {
         viewModelScope.launch(operationErrors) {
-            repository.updateSeries(bookId, series.trim(), order)
-            showSnackbar("已更新系列")
-            onSaved()
+            var ok = false
+            try {
+                if (repository.setCoverPage(bookId, page)) {
+                    showSnackbar("封面已更新为第 $page 页")
+                    ok = true
+                } else {
+                    showSnackbar("无法从第 $page 页生成封面")
+                }
+            } finally {
+                onFinished(ok)
+            }
+        }
+    }
+
+    fun moveSeriesOrder(bookId: String, series: String, order: Int, onSaved: () -> Unit = {}, onFinished: (Boolean) -> Unit = { if (it) onSaved() }) {
+        viewModelScope.launch(operationErrors) {
+            var ok = false
+            try {
+                repository.updateSeries(bookId, series.trim(), order)
+                showSnackbar("已更新系列")
+                ok = true
+            } finally {
+                onFinished(ok)
+            }
         }
     }
 
@@ -1628,6 +1668,12 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
     fun createCustomShelf(name: String, subtitle: String, isProtected: Boolean, onSaved: () -> Unit = {}) {
         val cleanName = name.trim()
         if (cleanName.isBlank()) return
+        if (isProtected && !_uiState.value.hasCustomPin && !canUseBiometrics()) {
+            _uiState.update { it.copy(requestPinSetup = true) }
+            pushSubScreen(SubScreen.PrivacySecuritySettings)
+            showSnackbar("请先设置 PIN 再创建隐藏书架")
+            return
+        }
         viewModelScope.launch(operationErrors) {
             repository.insertShelf(
                 ShelfEntity(
@@ -1647,6 +1693,11 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteCustomShelf(shelfId: String) {
+        val target = allShelves.value.firstOrNull { it.id == shelfId }
+        if (target?.isProtected == true && !_uiState.value.isVaultUnlocked) {
+            requestVaultUnlock { deleteCustomShelf(shelfId) }
+            return
+        }
         viewModelScope.launch(operationErrors) {
             repository.deleteShelfById(shelfId)
             showSnackbar("已删除书架，作品保留")
@@ -1655,12 +1706,92 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
 
     fun renameShelf(id: String, name: String, onSaved: () -> Unit = {}) {
         if (name.isBlank()) return
+        val target = allShelves.value.firstOrNull { it.id == id }
+        if (target?.isProtected == true && !_uiState.value.isVaultUnlocked) {
+            requestVaultUnlock { renameShelf(id, name, onSaved) }
+            return
+        }
         viewModelScope.launch(operationErrors) { repository.renameShelf(id, name.trim()); onSaved() }
     }
 
     fun renameTag(old: String, new: String) {
-        if (new.isBlank() || ',' in new) return
-        viewModelScope.launch(operationErrors) { repository.renameTag(old, new.trim()) }
+        val cleaned = new.trim().replace(",", "").replace("，", "")
+        if (cleaned.isBlank() || cleaned == old.trim()) return
+        viewModelScope.launch(operationErrors) {
+            repository.renameTag(old, cleaned)
+            showSnackbar("已更新标签")
+        }
+    }
+
+    fun addBooksToShelf(bookIds: List<String>, shelfId: String) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch(operationErrors) {
+            repository.addBooksToShelf(bookIds, shelfId)
+            showSnackbar("已加入书架")
+        }
+    }
+
+    fun requestRemoveBooks(bookIds: List<String>) {
+        if (bookIds.isEmpty()) return
+        _pendingRemoval.value = bookIds
+    }
+
+    fun removeBooksFromShelf(bookIds: List<String>, shelfId: String) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch(operationErrors) {
+            repository.removeBooksFromShelf(bookIds, shelfId)
+            showSnackbar("已移出书架")
+        }
+    }
+
+    fun rescanRepository(repo: com.example.data.local.RepositoryEntity) {
+        if (_uiState.value.isScanning) {
+            showSnackbar("已有扫描任务进行中")
+            return
+        }
+        val uri = runCatching { Uri.parse(repo.pathUri) }.getOrNull() ?: return
+        startScan {
+            val report = repository.scanRepository(uri, repo.name, repo.scanRule) { processed, discovered ->
+                reportScanProgress(processed, discovered)
+            }
+            scanSummary(report)
+        }
+    }
+
+    private val _storageUsage = MutableStateFlow(LibraryRepository.StorageUsage())
+    val storageUsage: StateFlow<LibraryRepository.StorageUsage> = _storageUsage.asStateFlow()
+
+    fun refreshStorageUsage() {
+        viewModelScope.launch(operationErrors) {
+            _storageUsage.value = repository.computeStorageUsage()
+        }
+    }
+
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun clearCacheCategory(category: String) {
+        viewModelScope.launch(operationErrors) {
+            val freed = repository.clearCacheCategory(category)
+            if (category == "covers" || category == "all") {
+                coil.Coil.imageLoader(getApplication()).memoryCache?.clear()
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    coil.Coil.imageLoader(getApplication()).diskCache?.clear()
+                }
+                coverRevision.update { it + 1 }
+            }
+            _storageUsage.value = repository.computeStorageUsage()
+            showSnackbar("已清理 ${LibraryRepository.formatSize(freed)}")
+        }
+    }
+
+    suspend fun nextVolumeFor(book: BookEntity): BookEntity? {
+        if (book.series.isBlank()) return null
+        val state = _uiState.value
+        return repository.seriesBooks(book.series)
+            .filter {
+                it.id != book.id && it.seriesOrder > book.seriesOrder && it.sourceStatus == "AVAILABLE" &&
+                    (!it.isVaultProtected || state.isVaultUnlocked) && (!it.isVaultEncrypted || state.fileVaultOpen)
+            }
+            .minByOrNull { it.seriesOrder }
     }
 
     fun deleteTag(tag: String) {
@@ -1687,6 +1818,9 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
     // ========================================================================
     // Annotations
     // ========================================================================
+    private fun formatNoteTime(): String =
+        java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+
     fun addAnnotation(
         bookId: String,
         chapterTitle: String,
@@ -1707,7 +1841,7 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
                     noteText = noteText,
                     colorName = colorName,
                     type = type,
-                    createdAtText = "刚刚"
+                    createdAtText = formatNoteTime()
                 )
             )
             val label = when (type) {
@@ -1716,6 +1850,14 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
                 else -> "阅读笔记"
             }
             showSnackbar("已保存$label (第 $pageNumber 页)")
+            onSaved()
+        }
+    }
+
+    fun updateAnnotation(annotation: AnnotationEntity, onSaved: () -> Unit = {}) {
+        viewModelScope.launch(operationErrors) {
+            repository.updateAnnotation(annotation.copy(createdAtText = formatNoteTime()))
+            showSnackbar("已更新笔记")
             onSaved()
         }
     }
@@ -1998,6 +2140,22 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(readerBrightness = value.coerceIn(0.2f, 1f)) }
     }
 
+    fun setReaderShowStatusBar(enabled: Boolean) {
+        _uiState.update { it.copy(readerShowStatusBar = enabled) }
+    }
+
+    fun setReaderPageGapDp(gapDp: Int) {
+        _uiState.update { it.copy(readerPageGapDp = gapDp.coerceIn(0, 24)) }
+    }
+
+    fun setReaderBgMode(mode: Int) {
+        _uiState.update { it.copy(readerBgMode = mode.coerceIn(0, 2)) }
+    }
+
+    fun setReaderKeepScreenOn(enabled: Boolean) {
+        _uiState.update { it.copy(readerKeepScreenOn = enabled) }
+    }
+
     fun setThemeMode(mode: ThemeMode) {
         _uiState.update { it.copy(themeMode = mode) }
     }
@@ -2015,6 +2173,7 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 coil.Coil.imageLoader(getApplication()).diskCache?.clear()
             }
+            _storageUsage.value = repository.computeStorageUsage()
             val mb = String.format(java.util.Locale.ROOT, "%.1f", covers / 1048576.0)
             showSnackbar("已清理 $mb MB，封面会自动重建")
         }
@@ -2040,7 +2199,7 @@ class AsterViewModel(application: Application) : AndroidViewModel(application) {
                 if (marks.any { it.type == "BOOKMARK" && it.pageNumber == page }) repository.removeBookmark(bookId, page)
                 else repository.insertAnnotation(AnnotationEntity(bookId = bookId, chapterTitle = chapter,
                     pageNumber = page, quoteText = "", noteText = "", colorName = "GREEN", type = "BOOKMARK",
-                    createdAtText = "刚刚"))
+                    createdAtText = formatNoteTime()))
             }
         }
     }

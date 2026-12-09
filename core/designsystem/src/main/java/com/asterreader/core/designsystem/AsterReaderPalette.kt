@@ -17,7 +17,15 @@ object AsterReaderPalette {
     val ChromeAccentMint = Color(0xFF9CD4B8)
     val ChromeBorderColor = Color(0x408AA899)
     val ComicPaper = Color(0xFF0E1311)
+    val ComicPaperOled = Color(0xFF000000)
+    val ComicPaperWarm = Color(0xFF1F2220)
     val ComicInk = Color(0xFFF2F6F4)
+
+    fun paperColor(mode: Int): Color = when (mode) {
+        1 -> ComicPaperOled
+        2 -> ComicPaperWarm
+        else -> ComicPaper
+    }
     val StatusSurface = Color(0xD9121815)
     val StatusText = Color(0xFFEAF2EE)
     val StatusIcon = Color(0xFFA7B8B0)

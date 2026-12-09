@@ -335,10 +335,7 @@ open class SettingsConsistencyTest {
         compose.onNodeWithTag("publication_canvas").performTouchInput { click(center) }
         compose.onNodeWithText("前 10 页").assertIsDisplayed()
         compose.onNodeWithText("后 10 页").assertIsDisplayed()
-        val pill = compose.onNodeWithTag("reader_mini_status_pill").getUnclippedBoundsInRoot()
-        val bounds = compose.onRoot().getUnclippedBoundsInRoot()
-        org.junit.Assert.assertTrue((bounds.right - pill.right).value <= 4f)
-        org.junit.Assert.assertTrue((pill.bottom - pill.top).value < 20f)
+        compose.onNodeWithTag("reader_mini_status_pill").assertDoesNotExist()
         capture("reader-compact-monet")
         compose.onNodeWithText("后 10 页").performClick()
         try {

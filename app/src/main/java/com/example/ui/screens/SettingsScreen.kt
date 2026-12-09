@@ -66,8 +66,18 @@ private fun SettingsScreenBody(
         return
     }
     if (onBack != null) BackHandler(enabled = !com.example.ui.components.LocalRootHandlesBack.current, onBack = onBack)
-    val shelves by viewModel.allShelves.collectAsStateWithLifecycle()
-    val books by viewModel.allBooks.collectAsStateWithLifecycle()
+    val shelves = if (section == "shelves") {
+        val state by viewModel.allShelves.collectAsStateWithLifecycle()
+        state
+    } else emptyList()
+    val books = if (section == "tags") {
+        val state by viewModel.allBooks.collectAsStateWithLifecycle()
+        state
+    } else emptyList()
+    val storageUsage by viewModel.storageUsage.collectAsStateWithLifecycle()
+    LaunchedEffect(section) {
+        if (section == "storage") viewModel.refreshStorageUsage()
+    }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
         uri -> uri?.let(viewModel::exportLibrary)
     }
@@ -151,10 +161,29 @@ private fun SettingsScreenBody(
                         AsterGroupDivider()
                         AsterSettingsRow("WebDAV", leadingIcon = Icons.Outlined.Cloud, onClick = { navigate("webdav") })
                     }
-                    if (repositories.isNotEmpty()) AsterSettingsGroup("目录") {
+                    if (repositories.isNotEmpty()) AsterSettingsGroup("已添加目录") {
                         repositories.forEachIndexed { index, repo ->
                             if (index > 0) AsterGroupDivider()
-                            AsterSettingsRow(repo.name, trailingText = "移除", onClick = { confirmation = "repo:${repo.id}" })
+                            val statusText = "${repo.bookCount} 本 · ${if (repo.storageType == "WEBDAV") "WebDAV" else "本地"} · ${if (repo.isHealthy) "正常" else repo.lastScanText.ifBlank { "待检查" }}"
+                            ListItem(
+                                headlineContent = { Text(repo.name, style = MaterialTheme.typography.bodyLarge) },
+                                supportingContent = { Text(statusText, style = MaterialTheme.typography.bodySmall) },
+                                trailingContent = {
+                                    Row {
+                                        IconButton(
+                                            enabled = !uiState.isScanning,
+                                            onClick = { viewModel.rescanRepository(repo) }
+                                        ) {
+                                            Icon(Icons.Outlined.Refresh, contentDescription = "重新扫描")
+                                        }
+                                        IconButton(onClick = { confirmation = "repo:${repo.id}" }) {
+                                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "移除", tint = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                },
+                                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = AsterPreferenceLayout.RowHeight)
+                            )
                         }
                     }
                 }
@@ -164,35 +193,84 @@ private fun SettingsScreenBody(
                             editShelf = null; shelfName = ""; shelfEditor = true
                         })
                     }
-                    shelves.forEachIndexed { index, shelf ->
-                        AsterSettingsGroup(shelf.name) {
-                            AsterSettingsRow("重命名", onClick = { editShelf = shelf; shelfName = shelf.name; shelfEditor = true })
-                            AsterGroupDivider()
-                            AsterSettingsRow("上移", enabled = index > 0, onClick = { viewModel.moveShelf(shelf, -1) })
-                            AsterGroupDivider()
-                            AsterSettingsRow("下移", enabled = index < shelves.lastIndex, onClick = { viewModel.moveShelf(shelf, 1) })
-                            AsterGroupDivider()
-                            AsterSettingsRow("删除书架", isDanger = true, onClick = { confirmation = "shelf:${shelf.id}" })
+                    if (shelves.isEmpty()) {
+                        Text("还没有自定义书架", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else AsterSettingsGroup("自定义书架") {
+                        shelves.forEachIndexed { index, shelf ->
+                            if (index > 0) AsterGroupDivider()
+                            ListItem(
+                                headlineContent = { Text(shelf.name, style = MaterialTheme.typography.bodyLarge) },
+                                supportingContent = shelf.subtitle.takeIf(String::isNotBlank)?.let { { Text(it, style = MaterialTheme.typography.bodySmall) } },
+                                trailingContent = {
+                                    Row {
+                                        IconButton(enabled = index > 0, onClick = { viewModel.moveShelf(shelf, -1) }) {
+                                            Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = "上移")
+                                        }
+                                        IconButton(enabled = index < shelves.lastIndex, onClick = { viewModel.moveShelf(shelf, 1) }) {
+                                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "下移")
+                                        }
+                                        val lockedShelf = shelf.isProtected && !uiState.isVaultUnlocked
+                                        IconButton(onClick = {
+                                            if (lockedShelf) viewModel.requestVaultUnlock { editShelf = shelf; shelfName = shelf.name; shelfEditor = true }
+                                            else { editShelf = shelf; shelfName = shelf.name; shelfEditor = true }
+                                        }) {
+                                            Icon(Icons.Outlined.Edit, contentDescription = "重命名")
+                                        }
+                                        IconButton(onClick = {
+                                            if (lockedShelf) viewModel.requestVaultUnlock { confirmation = "shelf:${shelf.id}" }
+                                            else confirmation = "shelf:${shelf.id}"
+                                        }) {
+                                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除书架", tint = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                },
+                                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = AsterPreferenceLayout.RowHeight)
+                            )
                         }
                     }
                 }
                 "tags" -> {
-                    val tags = remember(books) {
-                        books.flatMap { it.tagsCsv.split(',', '，') }
-                            .map(String::trim).filter(String::isNotEmpty).distinct().sorted()
+                    val tagCounts = remember(books) {
+                        val counts = linkedMapOf<String, Int>()
+                        books.forEach { book ->
+                            book.tagsCsv.split(',', '，').map(String::trim).filter(String::isNotEmpty).distinct().forEach { t ->
+                                counts[t] = (counts[t] ?: 0) + 1
+                            }
+                        }
+                        counts.entries.sortedBy { it.key }
                     }
-                    if (tags.isEmpty()) Text("没有标签", style = MaterialTheme.typography.bodyMedium)
-                    else AsterSettingsGroup {
-                        tags.forEachIndexed { index, tag ->
+                    if (tagCounts.isEmpty()) Text("还没有标签，可在作品详情「编辑信息」中添加。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    else AsterSettingsGroup("共 ${tagCounts.size} 个标签") {
+                        tagCounts.forEachIndexed { index, (tag, count) ->
                             if (index > 0) AsterGroupDivider()
-                            AsterSettingsRow(tag, onClick = { editTag = tag; tagName = tag })
+                            AsterSettingsRow(tag, trailingText = "$count 本", onClick = { editTag = tag; tagName = tag })
                         }
                     }
                 }
-                "storage" -> AsterSettingsGroup {
-                    AsterSettingsRow("清理缓存", onClick = { confirmation = "cache" })
-                    AsterGroupDivider()
-                    AsterSettingsRow("重建封面", onClick = viewModel::rebuildLibraryCovers)
+                "storage" -> {
+                    val fmt = com.example.data.local.LibraryRepository::formatSize
+                    AsterSettingsGroup("空间占用") {
+                        AsterSettingsRow("封面缓存", trailingText = if (storageUsage.coverCacheBytes > 0) fmt(storageUsage.coverCacheBytes) else "0 B",
+                            onClick = { viewModel.clearCacheCategory("covers") })
+                        AsterGroupDivider()
+                        AsterSettingsRow("阅读副本缓存", trailingText = if (storageUsage.readCacheBytes > 0) fmt(storageUsage.readCacheBytes) else "0 B",
+                            onClick = { viewModel.clearCacheCategory("read") })
+                        AsterGroupDivider()
+                        AsterSettingsRow("WebDAV 离线缓存", trailingText = if (storageUsage.webDavCacheBytes > 0) fmt(storageUsage.webDavCacheBytes) else "0 B",
+                            onClick = { viewModel.clearCacheCategory("webdav") })
+                        if (storageUsage.vaultBytes > 0) {
+                            AsterGroupDivider()
+                            AsterSettingsRow("文件保险库密文", trailingText = fmt(storageUsage.vaultBytes),
+                                onClick = { navigate("fileVault") })
+                        }
+                    }
+                    AsterSettingsGroup("维护") {
+                        AsterSettingsRow("一键清理全部缓存", trailingText = if (storageUsage.totalCacheBytes > 0) fmt(storageUsage.totalCacheBytes) else "已清空",
+                            onClick = { confirmation = "cache" })
+                        AsterGroupDivider()
+                        AsterSettingsRow("重建封面", onClick = viewModel::rebuildLibraryCovers)
+                    }
                 }
                 "backup" -> {
                     AsterSettingsGroup("备份与恢复") {
@@ -229,8 +307,8 @@ private fun SettingsScreenBody(
             val action = confirmation; confirmation = null
             when {
                 action == "cache" -> viewModel.clearRegenerableCache()
-                action == "export" -> export.launch("aster-library.json")
-                action == "restore" -> restore.launch(arrayOf("application/json"))
+                action == "export" -> runCatching { export.launch("aster-library.json") }.onFailure { viewModel.showSnackbar("无法打开文件选择器") }
+                action == "restore" -> runCatching { restore.launch(arrayOf("*/*")) }.onFailure { viewModel.showSnackbar("无法打开文件选择器") }
                 action?.startsWith("repo:") == true -> viewModel.deleteRepository(action.removePrefix("repo:"))
                 action?.startsWith("shelf:") == true -> viewModel.deleteCustomShelf(action.removePrefix("shelf:"))
                 action?.startsWith("tag:") == true -> viewModel.deleteTag(action.removePrefix("tag:"))
@@ -246,13 +324,20 @@ private fun SettingsScreenBody(
             else viewModel.renameShelf(shelf.id, shelfName, onSaved = { shelfEditor = false })
         }) { Text("保存") } }, dismissButton = { TextButton(onClick = { shelfEditor = false }) { Text("取消") } })
     if (editTag != null) AlertDialog(onDismissRequest = { editTag = null }, title = { Text("编辑标签") },
-        text = { OutlinedTextField(tagName, { tagName = it.take(80).replace(",", "") }, singleLine = true, label = { Text("名称") }) },
+        text = { OutlinedTextField(tagName, { tagName = it.take(80).replace(",", "").replace("，", "") }, singleLine = true, label = { Text("名称") }) },
         confirmButton = { TextButton(enabled = tagName.isNotBlank(), onClick = {
             viewModel.renameTag(editTag!!, tagName.trim()); editTag = null
         }) { Text("保存") } }, dismissButton = {
             Row {
+                TextButton(onClick = {
+                    val tag = editTag!!
+                    editTag = null
+                    viewModel.resetAllSearchFilters()
+                    viewModel.toggleSearchTagFilter(tag)
+                    viewModel.openSearch()
+                }) { Text("查看作品") }
                 TextButton(onClick = { confirmation = "tag:$editTag"; editTag = null }) {
-                    Text("删除标签", color = MaterialTheme.colorScheme.error)
+                    Text("删除", color = MaterialTheme.colorScheme.error)
                 }
                 TextButton(onClick = { editTag = null }) { Text("取消") }
             }

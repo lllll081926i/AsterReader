@@ -84,6 +84,16 @@ private fun ReaderSettingsContentBody(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (defaults) 0.38f else 1f))
             }
         }
+        val gapLabel = when (state.readerPageGapDp) {
+            0 -> "无缝"
+            in 1..10 -> "紧凑"
+            else -> "宽松"
+        }
+        val bgLabel = when (state.readerBgMode) {
+            1 -> "纯黑"
+            2 -> "柔灰"
+            else -> "深墨"
+        }
         AsterPreferenceGroup("页面") {
             AsterPreferenceItem("翻页", trailingText = modeLabels[ReaderLayoutMode.entries.indexOf(selectedMode)],
                 onClick = { picker = "mode" })
@@ -96,6 +106,12 @@ private fun ReaderSettingsContentBody(
                 AsterPreferenceDivider()
                 AsterPreferenceSwitch("从右向左", checked = rightToLeft, onCheckedChange = onRightToLeft)
             }
+            if (selectedMode == ReaderLayoutMode.VERTICAL_SCROLL) {
+                AsterPreferenceDivider()
+                AsterPreferenceItem("条漫间距", trailingText = gapLabel, onClick = { picker = "gap" })
+            }
+            AsterPreferenceDivider()
+            AsterPreferenceItem("阅读背景", trailingText = bgLabel, onClick = { picker = "bg" })
         }
         AsterPreferenceGroup("预加载") {
             AsterPreferenceSlider("向上预加载", "${state.preloadBefore} 页", state.preloadBefore.toFloat(),
@@ -108,7 +124,9 @@ private fun ReaderSettingsContentBody(
             AsterPreferenceSlider("亮度", "${(state.readerBrightness * 100).roundToInt()}%", state.readerBrightness,
                 0.2f..1f, onChange = model::setReaderBrightness)
             AsterPreferenceDivider()
-            AsterPreferenceSwitch("状态条", checked = showStatus, onCheckedChange = onShowStatus)
+            AsterPreferenceSwitch("常驻状态条", checked = showStatus, onCheckedChange = onShowStatus)
+            AsterPreferenceDivider()
+            AsterPreferenceSwitch("保持屏幕常亮", checked = state.readerKeepScreenOn, onCheckedChange = model::setReaderKeepScreenOn)
         }
         AsterPreferenceGroup("操作") {
             AsterPreferenceSwitch("音量键翻页", checked = state.volumeKeyPageTurn, onCheckedChange = model::setVolumeKeyPageTurn)
@@ -116,29 +134,50 @@ private fun ReaderSettingsContentBody(
         Spacer(Modifier.height(AsterLayout.BottomSpacing))
     }
     if (picker != null) {
-        val choosingMode = picker == "mode"
-        val choices = if (choosingMode) readerModeChoices.mapIndexed { index, choice ->
-            AsterChoice(modeLabels[index], choice.icon, choice.description)
-        } else readerFitChoices
-        val selected = if (choosingMode) ReaderLayoutMode.entries.indexOf(selectedMode)
-            else if (selectedFit == "适合屏幕") 0 else 1
-        AlertDialog(onDismissRequest = { picker = null }, title = { Text(if (choosingMode) "翻页" else "缩放") },
+        val (titleText, choices, selected) = when (picker) {
+            "mode" -> Triple(
+                "翻页",
+                readerModeChoices.mapIndexed { index, choice -> AsterChoice(modeLabels[index], choice.icon, choice.description) },
+                ReaderLayoutMode.entries.indexOf(selectedMode)
+            )
+            "fit" -> Triple("缩放", readerFitChoices, if (selectedFit == "适合屏幕") 0 else 1)
+            "gap" -> Triple(
+                "条漫间距",
+                listOf(
+                    AsterChoice("无缝", Icons.Outlined.RestartAlt),
+                    AsterChoice("紧凑（8dp）", Icons.Outlined.RestartAlt),
+                    AsterChoice("宽松（16dp）", Icons.Outlined.RestartAlt)
+                ),
+                when (state.readerPageGapDp) { 0 -> 0; in 1..10 -> 1; else -> 2 }
+            )
+            else -> Triple(
+                "阅读背景",
+                listOf(
+                    AsterChoice("深墨", Icons.Outlined.RestartAlt),
+                    AsterChoice("纯黑（OLED）", Icons.Outlined.RestartAlt),
+                    AsterChoice("柔灰", Icons.Outlined.RestartAlt)
+                ),
+                state.readerBgMode.coerceIn(0, 2)
+            )
+        }
+        AlertDialog(onDismissRequest = { picker = null }, title = { Text(titleText) },
             text = {
                 Column(Modifier.selectableGroup().verticalScroll(rememberScrollState())) {
                     choices.forEachIndexed { index, choice ->
                         ListItem(modifier = Modifier.fillMaxWidth().selectable(index == selected, role = Role.RadioButton,
                             onClick = {
-                                if (choosingMode) {
-                                    if (defaults) model.setReaderLayoutMode(ReaderLayoutMode.entries[index])
-                                    else onMode(ReaderLayoutMode.entries[index])
-                                } else {
-                                    if (defaults) model.setFitModeLabel(choice.label) else onFit(choice.label)
+                                when (picker) {
+                                    "mode" -> if (defaults) model.setReaderLayoutMode(ReaderLayoutMode.entries[index])
+                                        else onMode(ReaderLayoutMode.entries[index])
+                                    "fit" -> if (defaults) model.setFitModeLabel(choice.label) else onFit(choice.label)
+                                    "gap" -> model.setReaderPageGapDp(when (index) { 1 -> 8; 2 -> 16; else -> 0 })
+                                    "bg" -> model.setReaderBgMode(index)
                                 }
                                 picker = null
                             }).heightIn(min = AsterPreferenceLayout.RowHeight)
                             .semantics { contentDescription = choice.description ?: choice.label },
                             headlineContent = { Text(choice.label, style = MaterialTheme.typography.bodyLarge) },
-                            leadingContent = { Icon(choice.icon, null, Modifier.size(AsterPreferenceLayout.IconSize)) },
+                            leadingContent = if (picker in setOf("mode", "fit")) ({ Icon(choice.icon, null, Modifier.size(AsterPreferenceLayout.IconSize)) }) else null,
                             trailingContent = { RadioButton(index == selected, onClick = null) },
                             colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh))
                     }

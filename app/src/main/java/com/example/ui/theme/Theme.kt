@@ -8,11 +8,12 @@ val AsterShapes = com.asterreader.core.designsystem.AsterShapes
 @Composable
 fun AsterReaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    reduceMotion: Boolean = false,
     content: @Composable () -> Unit
-) = com.asterreader.core.designsystem.AsterReaderTheme(darkTheme, content)
+) = com.asterreader.core.designsystem.AsterReaderTheme(darkTheme, reduceMotion, content)
 
 @Composable
 fun MyApplicationTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
-) = AsterReaderTheme(darkTheme, content)
+) = AsterReaderTheme(darkTheme = darkTheme, content = content)

@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -133,7 +134,7 @@ fun PublicationDetailScreen(
         return
     }
     val owner = LocalLifecycleOwner.current
-    LaunchedEffect(book.id, book.currentPage, book.filePath, book.contentFingerprint,
+    LaunchedEffect(book.id, book.filePath, book.contentFingerprint,
         uiState.settingsLoaded, uiState.isAppLockedNow, uiState.isVaultUnlocked, uiState.fileVaultOpen, owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             try {
@@ -154,19 +155,23 @@ fun PublicationDetailScreen(
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var isSynopsisExpanded by remember { mutableStateOf(false) }
+    var synopsisOverflow by remember(book.synopsis) { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showFullTocSheet by remember { mutableStateOf(false) }
     var showAnnotationsSheet by remember { mutableStateOf(false) }
+    var showShelfPickerSheet by remember { mutableStateOf(false) }
     val sharedScopes = rememberAsterSharedScopes()
     val reduceMotion = sharedScopes.reduceMotion
     val favScale = remember { Animatable(1f) }
+    var previousFavorite by remember(book.id) { mutableStateOf(book.isFavorite) }
     LaunchedEffect(book.isFavorite) {
-        if (book.isFavorite && !reduceMotion) {
+        if (!previousFavorite && book.isFavorite && !reduceMotion) {
             favScale.animateTo(1.22f, AsterMotion.fastSpatialSpec)
             favScale.animateTo(1f, AsterMotion.pressSpringSpec)
         } else {
             favScale.snapTo(1f)
         }
+        previousFavorite = book.isFavorite
     }
     val openSection: (String) -> Unit = { viewModel.pushSubScreen(com.example.ui.SubScreen.PublicationDetail(book.id, it)) }
 
@@ -272,6 +277,14 @@ fun PublicationDetailScreen(
                                 }
                             )
                             DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Filled.Bookmark, contentDescription = null) },
+                                text = { Text("加入书架", maxLines = 1, softWrap = false) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showShelfPickerSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
                                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.LibraryBooks, contentDescription = null) },
                                 text = { Text("系列", maxLines = 1, softWrap = false) },
                                 onClick = {
@@ -315,6 +328,16 @@ fun PublicationDetailScreen(
                                 onClick = {
                                     showOverflowMenu = false
                                     viewModel.setBookHidden(book.id, !book.isVaultProtected)
+                                }
+                            )
+                            if (!book.isVaultEncrypted) DropdownMenuItem(
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = colorScheme.error)
+                                },
+                                text = { Text("从书库移除", color = colorScheme.error, maxLines = 1, softWrap = false) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    viewModel.requestRemoveBooks(listOf(book.id))
                                 }
                             )
                         }
@@ -432,31 +455,36 @@ fun PublicationDetailScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colorScheme.onSurfaceVariant,
                                     maxLines = if (isSynopsisExpanded) Int.MAX_VALUE else 3,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    onTextLayout = { layout ->
+                                        if (!isSynopsisExpanded) synopsisOverflow = layout.hasVisualOverflow
+                                    }
                                 )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    TextButton(
-                                        onClick = { isSynopsisExpanded = !isSynopsisExpanded },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.testTag("synopsis_toggle_btn")
+                                if (synopsisOverflow || isSynopsisExpanded) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
                                     ) {
-                                        Text(
-                                            text = if (isSynopsisExpanded) "收起" else "展开",
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                                            color = colorScheme.primary,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                        Icon(
-                                            imageVector = if (isSynopsisExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                            contentDescription = null,
-                                            tint = colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        TextButton(
+                                            onClick = { isSynopsisExpanded = !isSynopsisExpanded },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.testTag("synopsis_toggle_btn")
+                                        ) {
+                                            Text(
+                                                text = if (isSynopsisExpanded) "收起" else "展开",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                                color = colorScheme.primary,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                            Icon(
+                                                imageVector = if (isSynopsisExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                                contentDescription = null,
+                                                tint = colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -583,46 +611,57 @@ fun PublicationDetailScreen(
                         }
                     }
 
-                    // Bookmarks Summary Card (没有书签就不显示对应的位置块)
-                    if (annotations.isNotEmpty()) {
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = asterColors.surfaceContainerLow,
-                            border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f)),
-                            modifier = Modifier.fillMaxWidth()
+                    // Bookmarks & Notes Card (常驻提供入口，0 条时也能直接写笔记)
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = asterColors.surfaceContainerLow,
+                        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Bookmark,
-                                            contentDescription = null,
-                                            tint = colorScheme.primary,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        Text(
-                                            text = "书签",
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = colorScheme.onSurface,
-                                            maxLines = 1
-                                        )
-                                    }
-                                    TextButton(onClick = { showAnnotationsSheet = true }) {
-                                        Text("全部 (${annotations.size})", maxLines = 1, softWrap = false)
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Filled.Bookmark,
+                                        contentDescription = null,
+                                        tint = colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = "书签与笔记",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
                                 }
+                                TextButton(onClick = { showAnnotationsSheet = true }) {
+                                    Text(
+                                        if (annotations.isEmpty()) "写笔记" else "管理 (${annotations.size})",
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
 
-                                annotations.take(2).forEach { item ->
+                            if (annotations.isEmpty()) {
+                                Text(
+                                    text = "记录喜欢的画面或阅读感想，随时点击回看对应页码。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                annotations.take(3).forEach { item ->
+                                    val bodyText = item.noteText.ifBlank { item.quoteText }
                                     Surface(
                                         shape = MaterialTheme.shapes.medium,
                                         color = asterColors.surfaceContainer,
@@ -640,27 +679,32 @@ fun PublicationDetailScreen(
                                                 horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
                                                 Text(
-                                                    text = "${item.chapterTitle} · 第 ${item.pageNumber} 页",
+                                                    text = "${item.chapterTitle.ifBlank { "第 ${item.pageNumber} 页" }} · 第 ${item.pageNumber} 页",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = colorScheme.primary,
                                                     maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (item.createdAtText.isNotBlank()) {
+                                                    Text(
+                                                        text = item.createdAtText,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colorScheme.outline,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
+                                            }
+                                            if (bodyText.isNotBlank()) {
+                                                Text(
+                                                    text = bodyText,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colorScheme.onSurface,
+                                                    maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
-                                                Text(
-                                                    text = item.createdAtText,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colorScheme.outline,
-                                                    maxLines = 1,
-                                                    softWrap = false
-                                                )
                                             }
-                                            Text(
-                                                text = "“${item.quoteText}”",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colorScheme.onSurface,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
                                         }
                                     }
                                 }
@@ -678,41 +722,30 @@ fun PublicationDetailScreen(
         val isExitingDetail = animatedScope?.transition?.targetState == androidx.compose.animation.EnterExitState.PostExit
         val islandReveal = remember(book.id) { Animatable(if (reduceMotion) 1f else 0f) }
         val islandAlpha = remember(book.id) { Animatable(if (reduceMotion) 1f else 0f) }
+        var hasPoppedIn by remember(book.id) { mutableStateOf(false) }
         LaunchedEffect(book.id, reduceMotion, isExitingDetail) {
             if (reduceMotion) {
                 islandAlpha.snapTo(1f)
                 islandReveal.snapTo(1f)
+                hasPoppedIn = true
             } else if (isExitingDetail) {
                 launch {
-                    islandAlpha.animateTo(
-                        targetValue = 0f,
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 120,
-                            easing = AsterMotion.EmphasizedAccelerateEasing
-                        )
-                    )
+                    islandAlpha.animateTo(targetValue = 0f, animationSpec = AsterMotion.dockYieldSpec)
                 }
-                islandReveal.animateTo(
-                    targetValue = 0.35f,
-                    animationSpec = androidx.compose.animation.core.tween(
-                        durationMillis = 120,
-                        easing = AsterMotion.EmphasizedAccelerateEasing
-                    )
-                )
-            } else {
+                islandReveal.animateTo(targetValue = 0.35f, animationSpec = AsterMotion.dockYieldSpec)
+            } else if (!hasPoppedIn) {
+                hasPoppedIn = true
                 islandAlpha.snapTo(0f)
                 islandReveal.snapTo(0f)
                 kotlinx.coroutines.delay(35L)
                 launch {
-                    islandAlpha.animateTo(
-                        targetValue = 1f,
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 160,
-                            easing = AsterMotion.EmphasizedDecelerateEasing
-                        )
-                    )
+                    islandAlpha.animateTo(targetValue = 1f, animationSpec = AsterMotion.fastEffectsSpec)
                 }
                 islandReveal.animateTo(1f, AsterMotion.islandPopSpringSpec)
+            } else {
+                // 从阅读器返回或取消侧滑返回时平滑复位，不再突兀归零闪烁
+                launch { islandAlpha.animateTo(1f, AsterMotion.fastEffectsSpec) }
+                islandReveal.animateTo(1f, AsterMotion.fastSpatialSpec)
             }
         }
         val detailDensity = androidx.compose.ui.platform.LocalDensity.current
@@ -899,9 +932,75 @@ fun PublicationDetailScreen(
         }
     }
 
-    // Bookmarks, Highlights & Notes Bottom Sheet
+    // 加入书架弹窗
+    if (showShelfPickerSheet) {
+        val shelves by viewModel.allShelves.collectAsStateWithLifecycle()
+        val currentShelfIds = remember(book.shelfIdsCsv) {
+            book.shelfIdsCsv.split(',').map(String::trim).filter(String::isNotEmpty).toSet()
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showShelfPickerSheet = false },
+            containerColor = asterColors.surfaceBright
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("加入书架", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (shelves.isEmpty()) {
+                    Text("还没有自定义书架，请先在书架页新建。", style = MaterialTheme.typography.bodyMedium, color = colorScheme.onSurfaceVariant)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(shelves, key = { it.id }, contentType = { "detail_shelf_row" }) { shelf ->
+                            val attached = shelf.id in currentShelfIds
+                            Surface(
+                                onClick = {
+                                    if (attached) viewModel.removeBooksFromShelf(listOf(book.id), shelf.id)
+                                    else viewModel.addBooksToShelf(listOf(book.id), shelf.id)
+                                },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (attached) colorScheme.secondaryContainer else asterColors.surfaceContainerLow
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(shelf.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (attached) "已加入（点击移出）" else "加入",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
+    // Bookmarks, Highlights & Notes Bottom Sheet（支持多行、四色、指定页码、编辑已有笔记、imePadding 防遮挡）
     if (showAnnotationsSheet) {
+        var editingItem by remember { mutableStateOf<com.example.data.local.AnnotationEntity?>(null) }
         var newNoteInput by remember { mutableStateOf("") }
+        var notePageInput by remember { mutableStateOf(book.currentPage.coerceAtLeast(1).toString()) }
+        var selectedColor by remember { mutableStateOf("GREEN") }
+        var savingNote by remember { mutableStateOf(false) }
+        val maxPages = book.totalPages.coerceAtLeast(1)
+        val parsedPage = notePageInput.toIntOrNull()?.coerceIn(1, maxPages) ?: book.currentPage.coerceIn(1, maxPages)
+        val matchedChapter = remember(chapters, parsedPage) {
+            chapters.firstOrNull { parsedPage in it.startPage..it.endPage }?.title ?: "第 $parsedPage 页"
+        }
         ModalBottomSheet(
             onDismissRequest = { showAnnotationsSheet = false },
             containerColor = asterColors.surfaceBright
@@ -910,6 +1009,7 @@ fun PublicationDetailScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .imePadding()
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -919,43 +1019,121 @@ fun PublicationDetailScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "书签与笔记",
+                        text = if (editingItem != null) "编辑笔记" else "书签与笔记",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                         maxLines = 1
                     )
-                    Button(
-                        onClick = {
-                            viewModel.addAnnotation(
-                                bookId = book.id,
-                                chapterTitle = book.currentChapterTitle,
-                                pageNumber = book.currentPage,
-                                quoteText = "第 ${book.currentPage} 页",
-                                noteText = newNoteInput.ifBlank { "" },
-                                colorName = "GREEN",
-                                type = if (newNoteInput.isBlank()) "BOOKMARK" else "NOTE",
-                                onSaved = { newNoteInput = "" }
-                            )
-                        },
-                        shape = CircleShape,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-                    ) {
-                        Text(if (newNoteInput.isBlank()) "添加书签" else "保存笔记")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (editingItem != null) {
+                            TextButton(enabled = !savingNote, onClick = {
+                                editingItem = null
+                                newNoteInput = ""
+                                notePageInput = book.currentPage.coerceAtLeast(1).toString()
+                                selectedColor = "GREEN"
+                            }) { Text("取消编辑") }
+                        }
+                        Button(
+                            enabled = !savingNote,
+                            onClick = {
+                                savingNote = true
+                                val targetEdit = editingItem
+                                val trimmed = newNoteInput.trim()
+                                if (targetEdit != null) {
+                                    viewModel.updateAnnotation(
+                                        targetEdit.copy(
+                                            chapterTitle = matchedChapter,
+                                            pageNumber = parsedPage,
+                                            noteText = trimmed,
+                                            colorName = selectedColor,
+                                            type = if (trimmed.isBlank()) "BOOKMARK" else "NOTE"
+                                        ),
+                                        onSaved = {
+                                            savingNote = false
+                                            editingItem = null
+                                            newNoteInput = ""
+                                            notePageInput = book.currentPage.coerceAtLeast(1).toString()
+                                        }
+                                    )
+                                } else {
+                                    viewModel.addAnnotation(
+                                        bookId = book.id,
+                                        chapterTitle = matchedChapter,
+                                        pageNumber = parsedPage,
+                                        quoteText = "",
+                                        noteText = trimmed,
+                                        colorName = selectedColor,
+                                        type = if (trimmed.isBlank()) "BOOKMARK" else "NOTE",
+                                        onSaved = { savingNote = false; newNoteInput = "" }
+                                    )
+                                }
+                            },
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text(if (savingNote) "保存中…" else if (editingItem != null) "更新笔记" else if (newNoteInput.isBlank()) "添加书签" else "保存笔记")
+                        }
                     }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        listOf(
+                            "GREEN" to AnnotationGreen,
+                            "YELLOW" to AnnotationYellow,
+                            "BLUE" to AnnotationBlue,
+                            "PINK" to AnnotationPink
+                        ).forEach { (name, color) ->
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(color)
+                                    .then(
+                                        if (selectedColor == name) Modifier.padding(2.dp) else Modifier
+                                    )
+                                    .clickable { selectedColor = name },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selectedColor == name) {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(colorScheme.surface))
+                                }
+                            }
+                        }
+                    }
+                    androidx.compose.material3.OutlinedTextField(
+                        value = notePageInput,
+                        onValueChange = { notePageInput = it.filter(Char::isDigit).take(6) },
+                        label = { Text("页码") },
+                        singleLine = true,
+                        modifier = Modifier.width(96.dp)
+                    )
                 }
 
                 OutlinedTextField(
                     value = newNoteInput,
-                    onValueChange = { newNoteInput = it },
-                    label = { Text("笔记") },
-                    singleLine = true,
+                    onValueChange = { newNoteInput = it.take(2000) },
+                    label = { Text("写下想法或留空仅打书签") },
+                    minLines = 2,
+                    maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                LazyColumn(
+                if (annotations.isEmpty()) {
+                    Text(
+                        text = "暂无书签与笔记，点击上方按钮添加第一条。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
-                    items(annotations, key = { it.id }) { item ->
+                    items(annotations, key = { it.id }, contentType = { "annotation_row" }) { item ->
                         val badgeTint = when (item.colorName) {
                             "YELLOW" -> AnnotationYellow
                             "BLUE" -> AnnotationBlue
@@ -993,17 +1171,29 @@ fun PublicationDetailScreen(
                                                 .background(badgeTint)
                                         )
                                         Text(
-                                            text = "${item.chapterTitle} · 第 ${item.pageNumber} 页",
+                                            text = "${item.chapterTitle.ifBlank { "第 ${item.pageNumber} 页" }} · 第 ${item.pageNumber} 页",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = colorScheme.primary,
-                                            maxLines = 1
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (item.createdAtText.isNotBlank()) {
+                                            Text(
+                                                text = item.createdAtText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colorScheme.outline,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                    if (item.quoteText.isNotBlank()) {
+                                        Text(
+                                            text = item.quoteText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colorScheme.onSurface
                                         )
                                     }
-                                    Text(
-                                        text = "“${item.quoteText}”",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colorScheme.onSurface
-                                    )
                                     if (item.noteText.isNotBlank()) {
                                         Text(
                                             text = item.noteText,
@@ -1012,12 +1202,26 @@ fun PublicationDetailScreen(
                                         )
                                     }
                                 }
-                                IconButton(onClick = { viewModel.deleteAnnotation(item.id) }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.DeleteOutline,
-                                        contentDescription = "删除",
-                                        tint = colorScheme.outline
-                                    )
+                                Row {
+                                    IconButton(onClick = {
+                                        editingItem = item
+                                        newNoteInput = item.noteText
+                                        notePageInput = item.pageNumber.toString()
+                                        selectedColor = item.colorName
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Edit,
+                                            contentDescription = "编辑",
+                                            tint = colorScheme.primary
+                                        )
+                                    }
+                                    IconButton(onClick = { viewModel.deleteAnnotation(item.id) }) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DeleteOutline,
+                                            contentDescription = "删除",
+                                            tint = colorScheme.outline
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1120,10 +1324,31 @@ private fun DetailMetadataColumn(
             }
         }
 
+        val importLabel = remember(book.addedAt, book.updatedTimeText) {
+            com.example.ui.importTimeText(book.addedAt, book.updatedTimeText)
+        }
+        val tagList = remember(book.tagsCsv) {
+            book.tagsCsv.split(',', '，').map(String::trim).filter(String::isNotEmpty).distinct()
+        }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (book.series.isNotBlank()) {
+                Surface(
+                    shape = CircleShape,
+                    color = colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = if (book.seriesOrder > 0) "${book.series} · 第 ${book.seriesOrder} 卷" else book.series,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
             Surface(
                 shape = CircleShape,
                 color = asterColors.surfaceContainer
@@ -1149,7 +1374,7 @@ private fun DetailMetadataColumn(
                 }
             }
 
-            if (com.example.ui.importTimeText(book.addedAt, book.updatedTimeText).isNotBlank()) Surface(
+            if (importLabel.isNotBlank()) Surface(
                 shape = CircleShape,
                 color = asterColors.surfaceContainer
             ) {
@@ -1165,11 +1390,26 @@ private fun DetailMetadataColumn(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = com.example.ui.importTimeText(book.addedAt, book.updatedTimeText),
+                        text = importLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         softWrap = false
+                    )
+                }
+            }
+            tagList.forEach { tag ->
+                Surface(
+                    shape = CircleShape,
+                    color = colorScheme.primaryContainer.copy(alpha = 0.6f)
+                ) {
+                    Text(
+                        text = "#$tag",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
             }

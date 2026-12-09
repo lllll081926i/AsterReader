@@ -136,7 +136,7 @@ internal fun AsterNavigation(
                                 content(navFrame)
                             }
                         }
-                        if (shouldRetainFrame && retainState) {
+                        if (shouldRetainFrame) {
                             holder.SaveableStateProvider(navFrame.stateKey, page)
                         } else {
                             CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
@@ -200,9 +200,12 @@ internal fun AsterNavigation(
                 if (!animateBack || reduceMotion) {
                     EnterTransition.None togetherWith ExitTransition.None
                 } else {
+                    val initialFrame = initialState.entries.lastOrNull()?.metadata?.get(FRAME_META_KEY) as? NavigationFrame
+                    val targetFrame = targetState.entries.lastOrNull()?.metadata?.get(FRAME_META_KEY) as? NavigationFrame
                     AsterMotion.predictivePopTransition(
                         reduceMotion = false,
-                        fromLeftEdge = swipeEdge == BackEventCompat.EDGE_LEFT
+                        fromLeftEdge = swipeEdge == BackEventCompat.EDGE_LEFT,
+                        sharedDetail = isSharedDetailPair(initialFrame, targetFrame)
                     )
                 }
             }

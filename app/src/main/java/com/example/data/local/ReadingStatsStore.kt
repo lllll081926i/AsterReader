@@ -13,12 +13,14 @@ import java.time.format.DateTimeFormatter
  * 只记录「在阅读器里停留的时间」，不做任何内容或行为采集。
  */
 class ReadingStatsStore(context: Context) {
-    private val preferences by lazy { context.getSharedPreferences("reading_stats", Context.MODE_PRIVATE) }
+    private val appContext = context.applicationContext
+    private val preferences by lazy { appContext.getSharedPreferences("reading_stats", Context.MODE_PRIVATE) }
 
     data class Summary(
         val todayMinutes: Int = 0,
         val weekMinutes: Int = 0,
         val totalMinutes: Int = 0,
+        val streakDays: Int = 0,
         /** 最近 7 天，从早到晚。 */
         val daily: List<DailyMinutes> = emptyList()
     ) {
@@ -32,56 +34,57 @@ class ReadingStatsStore(context: Context) {
     suspend fun record(minutes: Double) = withContext(Dispatchers.IO) {
         if (!minutes.isFinite() || minutes <= 0.0 || minutes > 24 * 60) return@withContext
         mutationMutex.withLock {
-        val today = LocalDate.now()
-        val key = today.format(STORAGE_DATE)
-        val current = preferences.getFloat(key, 0f)
-        // 分钟按整分累加，避免每次进出都写小数
-        val updated = current + minutes.toFloat()
-        val total = preferences.getFloat("lifetime_minutes", preferences.all.values.filterIsInstance<Float>().sum())
-        check(preferences.edit().putFloat(key, updated).putFloat("lifetime_minutes", total + minutes.toFloat()).commit()) { "无法保存阅读统计" }
-        prune(today)
+            val today = LocalDate.now()
+            val key = today.format(STORAGE_DATE)
+            val current = preferences.getFloat(key, 0f)
+            val updated = current + minutes.toFloat()
+            val total = preferences.getFloat("lifetime_minutes", preferences.all.values.filterIsInstance<Float>().sum())
+            val editor = preferences.edit()
+                .putFloat(key, updated)
+                .putFloat("lifetime_minutes", total + minutes.toFloat())
+            val cutoff = today.minusDays(60)
+            for (storedKey in preferences.all.keys) {
+                val date = runCatching { LocalDate.parse(storedKey, STORAGE_DATE) }.getOrNull() ?: continue
+                if (date.isBefore(cutoff)) editor.remove(storedKey)
+            }
+            check(editor.commit()) { "无法保存阅读统计" }
         }
     }
 
     suspend fun read(): Summary = withContext(Dispatchers.IO) {
-        val today = LocalDate.now()
-        val weekStart = today.minusDays(6)
-        var total = 0.0
-        var week = 0.0
-        var todayMinutes = 0.0
-        val perDay = HashMap<LocalDate, Int>()
-        val stored = preferences.all
-        for ((key, value) in stored) {
-            if (value !is Float) continue
-            val date = runCatching { LocalDate.parse(key, STORAGE_DATE) }.getOrNull() ?: continue
-            total += value
-            if (!date.isBefore(weekStart)) week += value
-            if (date == today) todayMinutes += value
-            if (!date.isBefore(weekStart)) perDay[date] = value.toInt()
-        }
-        Summary(
-            todayMinutes = todayMinutes.toInt(),
-            weekMinutes = week.toInt(),
-            totalMinutes = preferences.getFloat("lifetime_minutes", total.toFloat()).toInt(),
-            daily = (0..6).map { offset ->
+        mutationMutex.withLock {
+            val today = LocalDate.now()
+            val weekStart = today.minusDays(6)
+            var total = 0.0
+            val allDays = HashMap<LocalDate, Int>()
+            val stored = preferences.all
+            val lifetimeRaw = (stored["lifetime_minutes"] as? Float)
+            for ((key, value) in stored) {
+                if (key == "lifetime_minutes" || value !is Float) continue
+                val date = runCatching { LocalDate.parse(key, STORAGE_DATE) }.getOrNull() ?: continue
+                if (date.isAfter(today)) continue
+                total += value
+                val dayMinutes = value.toInt().coerceAtLeast(0)
+                if (dayMinutes > 0) allDays[date] = dayMinutes
+            }
+            val daily = (0..6).map { offset ->
                 val day = weekStart.plusDays(offset.toLong())
-                DailyMinutes(day, perDay[day] ?: 0)
+                DailyMinutes(day, allDays[day] ?: 0)
             }
-        )
-    }
-
-    private fun prune(today: LocalDate) {
-        val cutoff = today.minusDays(60)
-        val editor = preferences.edit()
-        var changed = false
-        for (key in preferences.all.keys) {
-            val date = runCatching { LocalDate.parse(key, STORAGE_DATE) }.getOrNull() ?: continue
-            if (date.isBefore(cutoff)) {
-                editor.remove(key)
-                changed = true
+            var streak = 0
+            var cursor = if ((allDays[today] ?: 0) > 0) today else today.minusDays(1)
+            while ((allDays[cursor] ?: 0) > 0 && streak < 60) {
+                streak++
+                cursor = cursor.minusDays(1)
             }
+            Summary(
+                todayMinutes = allDays[today] ?: 0,
+                weekMinutes = daily.sumOf { it.minutes },
+                totalMinutes = (lifetimeRaw ?: total.toFloat()).toInt().coerceAtLeast(0),
+                streakDays = streak,
+                daily = daily
+            )
         }
-        if (changed) editor.apply()
     }
 
     private companion object {
